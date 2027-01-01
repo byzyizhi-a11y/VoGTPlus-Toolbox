@@ -1869,7 +1869,7 @@ namespace VoGTPlus
             var bBridgeStart = new Button { Text = "启动语音桥", Location = new Point(510, 23), Size = new Size(100, 26) };
             var bVoiceInstall = new Button { Text = "安装语音桥", Location = new Point(616, 23), Size = new Size(100, 26) };
             var bAudioStart = new Button { Text = "接通音频", Location = new Point(722, 23), Size = new Size(100, 26) };
-            var bAudioStop = new Button { Text = "停止音频", Location = new Point(828, 23), Size = new Size(90, 26) };
+            var bAudioStop = new Button { Text = "停止上行", Location = new Point(828, 23), Size = new Size(90, 26) };
             var bAudioRefresh = new Button { Text = "刷新音频设备", Location = new Point(510, 53), Size = new Size(100, 26) };
             var bAudioTest = new Button { Text = "测试音频", Location = new Point(616, 53), Size = new Size(100, 26) };
             _chkAudioAuto = new CheckBox { Text = "通话时自动启用", AutoSize = true, Location = new Point(722, 55), Checked = true };
@@ -1886,7 +1886,7 @@ namespace VoGTPlus
             _lblAudioHint = new Label
             {
                 Location = new Point(14, 142), Size = new Size(900, 92), AutoSize = false,
-                ForeColor = Color.Gray, Text = "语音桥未启动。自动模式下拨通后会启动模块语音桥并接通音频；语音桥启动一次后保持常驻，可跨通话复用。"
+                ForeColor = Color.Gray, Text = "语音桥未启动。自动模式下拨通后会启动模块语音桥并接通音频；语音桥当前只绑定启动它的那一通电话；后续通话需重启模块。"
             };
             g2.Controls.Add(_lblAudioHint);
 
@@ -1903,7 +1903,7 @@ namespace VoGTPlus
             bBridgeStart.Click += delegate { StartModuleBridge(); };
             bVoiceInstall.Click += delegate { InstallVoiceBridge(); };
             bAudioStart.Click += delegate { StartVoiceAudio(); };
-            bAudioStop.Click += delegate { StopVoiceAudio(); };
+            bAudioStop.Click += delegate { StopVoiceUplink(); };
             bAudioRefresh.Click += delegate { RefreshAudioDevices(); };
             bAudioTest.Click += delegate { TestVoiceAudio(); };
             _chkAudioMute.CheckedChanged += delegate { ApplyVoiceMute(); };
@@ -2595,7 +2595,7 @@ namespace VoGTPlus
             }
             else
             {
-                SetAudioHint("已发现模块 UAC2 声卡与电脑音频设备。\r\n自动模式下，拨通电话后会自动启动模块语音桥并接通音频；模块语音桥启动一次后保持常驻，跨通话复用。");
+                SetAudioHint("已发现模块 UAC2 声卡与电脑音频设备。\r\n自动模式下，拨通电话后会自动启动模块语音桥并接通音频；模块语音桥当前只绑定本通电话；下一通需重启模块。");
             }
         }
 
@@ -2643,7 +2643,26 @@ namespace VoGTPlus
 
         private bool StartVoiceAudio()
         {
-            if (IsVoiceAudioRunning()) return true;
+            bool aRunning = _voicePathA != null && _voicePathA.IsRunning;
+            bool bRunning = _voicePathB != null && _voicePathB.IsRunning;
+            if (aRunning)
+            {
+                // Keep the downlink/host UAC capture stream alive across calls;
+                // only the uplink path is opened per call.
+                if (_chkAudioMute != null && _chkAudioMute.Checked)
+                {
+                    if (bRunning) StopVoiceUplink();
+                    return true;
+                }
+                if (bRunning) return true;
+                if (StartVoicePathB())
+                {
+                    SetAudioHint("电脑音频已接通（双向）。\r\n模块麦克风（对方）→ 电脑扬声器；电脑麦克风 → 模块扬声器。\r\n模块语音桥当前只绑定本通电话；下一通需重启模块。");
+                    return true;
+                }
+                SetAudioHint("下行音频保持接通，但上行音频打开失败。\r\n请检查电脑麦克风是否被占用，或点“刷新音频设备”后重试。");
+                return false;
+            }
             if (_cmbAudioModIn == null || _cmbAudioPcOut == null || _cmbAudioPcIn == null || _cmbAudioModOut == null) return false;
             // Windows can reorder the waveOut device ids when the module UAC2 sound
             // card is re-enumerated.  Re-read the list immediately before opening
@@ -2672,12 +2691,21 @@ namespace VoGTPlus
             if (_chkAudioMute != null && _chkAudioMute.Checked)
                 _log.Add(LogSource.Voice, "已静音上行（不发送电脑麦克风声音）");
             if (_chkAudioMute != null && _chkAudioMute.Checked)
-                SetAudioHint("电脑音频已接通（上行静音）。\r\n模块麦克风（对方）→ 电脑扬声器。\r\n模块语音桥启动一次后保持常驻，跨通话复用。");
+                SetAudioHint("电脑音频已接通（上行静音）。\r\n模块麦克风（对方）→ 电脑扬声器。\r\n模块语音桥当前只绑定本通电话；下一通需重启模块。");
             else if (bOk)
-                SetAudioHint("电脑音频已接通（双向）。\r\n模块麦克风（对方）→ 电脑扬声器；电脑麦克风 → 模块扬声器。\r\n模块语音桥启动一次后保持常驻，跨通话复用。");
+                SetAudioHint("电脑音频已接通（双向）。\r\n模块麦克风（对方）→ 电脑扬声器；电脑麦克风 → 模块扬声器。\r\n模块语音桥当前只绑定本通电话；下一通需重启模块。");
             else
                 SetAudioHint("下行音频已接通（模块麦克风 → 电脑扬声器），但上行音频打开失败。\r\n请检查电脑麦克风是否被占用，或点“刷新音频设备”后重试。");
             return bOk || (_chkAudioMute != null && _chkAudioMute.Checked);
+        }
+
+        private void StopVoiceUplink()
+        {
+            if (_voicePathB == null) return;
+            try { _voicePathB.Stop(); } catch { }
+            try { _voicePathB.Dispose(); } catch { }
+            _voicePathB = null;
+            _log.Add(LogSource.Voice, "上行已停止（保留下行 UAC 通路）");
         }
 
         private void StopVoiceAudio()
@@ -2685,7 +2713,7 @@ namespace VoGTPlus
             bool had = _voicePathA != null || _voicePathB != null;
             if (_voicePathA != null) { try { _voicePathA.Stop(); } catch { } try { _voicePathA.Dispose(); } catch { } _voicePathA = null; }
             if (_voicePathB != null) { try { _voicePathB.Stop(); } catch { } try { _voicePathB.Dispose(); } catch { } _voicePathB = null; }
-            if (had) SetAudioHint("电脑音频已停止。\r\n模块语音桥保持常驻，跨通话复用；重启模块可重置语音桥。");
+            if (had) SetAudioHint("电脑音频已停止。\r\n模块语音桥保持常驻；当前只绑定本通电话，下一通需重启模块。");
         }
 
         private void ApplyVoiceMute()
@@ -2709,7 +2737,7 @@ namespace VoGTPlus
         {
             StartVoiceAudio();
             _log.Add(LogSource.Voice, "音频测试 4 秒……");
-            RunLater(4000, delegate { StopVoiceAudio(); _log.Add(LogSource.Voice, "音频测试结束"); });
+            RunLater(4000, delegate { StopVoiceUplink(); _log.Add(LogSource.Voice, "音频测试结束（下行通路保留）"); });
         }
 
         private string FindAdbPath()
@@ -2811,7 +2839,7 @@ namespace VoGTPlus
             _log.Add(LogSource.Voice, "安装语音桥：" + (ok ? "成功" : "失败") + "。" + TrimText(p1 + " " + p2 + " " + p3 + " " + p4));
             if (ok)
             {
-                SetAudioHint("语音桥已推送到模块 /data。\r\n" + (running ? "模块语音桥当前正在运行，新文件要等重启模块后才会生效。" : "请在通话接通后启动（自动模式会自动启动）；启动一次后保持常驻。"));
+                SetAudioHint("语音桥已推送到模块 /data。\r\n" + (running ? "模块语音桥当前正在运行，新文件要等重启模块后才会生效。" : "请在通话接通后启动（自动模式会自动启动）；当前只绑定本通电话，下一通需重启模块。"));
                 _log.Add(LogSource.Voice, running ? "语音桥文件已更新；模块重启后生效" : "语音桥文件已安装完成");
             }
             else
@@ -2842,8 +2870,8 @@ namespace VoGTPlus
                 return;
             }
             string r = _at.Send("AT+SYSCMD=sh /data/voice_start.sh", 1800, true);
-            _log.Add(LogSource.Voice, "已发送启动模块语音桥（需在通话中使用；已运行时会自动复用）");
-            SetAudioHint("模块语音桥启动命令已发送。\r\n若模块首次启动语音桥，请等 1~2 秒后再拨号/接听；成功后保持常驻。\r\n" + (r.IndexOf("ERROR", StringComparison.Ordinal) >= 0 ? "AT 返回 ERROR，请检查 /data/voice_start.sh 是否存在。" : ""));
+            _log.Add(LogSource.Voice, "已发送启动模块语音桥（需在通话中使用；已运行时复用，但语音只绑定启动它的那一通）");
+            SetAudioHint("模块语音桥启动命令已发送。\r\n若模块首次启动语音桥，请等 1~2 秒后再拨号/接听；当前只绑定本通电话，下一通需重启模块。\r\n" + (r.IndexOf("ERROR", StringComparison.Ordinal) >= 0 ? "AT 返回 ERROR，请检查 /data/voice_start.sh 是否存在。" : ""));
         }
 
         private void StopModuleBridge()
@@ -2898,7 +2926,10 @@ namespace VoGTPlus
                     {
                         if (_at.IsOpen && !_at.Busy)
                             _at.Send("AT+SYSCMD=sh /data/voice_start.sh", 1800, true);
-                        SetAudioHint("通话中：模块语音桥保持运行，电脑音频已接通（双向）。\r\n模块麦克风（对方）→ 电脑扬声器；电脑麦克风 → 模块扬声器。\r\n下一通电话会自动复用语音桥。");
+                        if (_chkAudioMute != null && _chkAudioMute.Checked)
+                            SetAudioHint("通话中：模块语音桥保持运行，电脑音频已接通（上行静音）。\r\n模块麦克风（对方）→ 电脑扬声器。\r\n当前语音桥只绑定本通电话；下一通需重启模块。");
+                        else
+                            SetAudioHint("通话中：模块语音桥保持运行，电脑音频已接通（双向）。\r\n模块麦克风（对方）→ 电脑扬声器；电脑麦克风 → 模块扬声器。\r\n当前语音桥只绑定本通电话；下一通需重启模块。");
                     }
                 }
                 else
@@ -2909,9 +2940,9 @@ namespace VoGTPlus
             }
             else
             {
-                StopVoiceAudio();
-                _log.Add(LogSource.Voice, "通话结束，电脑音频已停止；模块语音桥保持常驻");
-                SetAudioHint("通话结束，电脑音频已停止。\r\n模块语音桥保持常驻，下次通话可直接复用；重启模块可重置语音桥。");
+                StopVoiceUplink();
+                _log.Add(LogSource.Voice, "通话结束，上行已停止；下行 UAC 通路保持，模块语音桥常驻");
+                SetAudioHint("通话结束，上行已停止；下行通路保持、模块语音桥常驻。\r\n注意：当前语音桥只绑定本通电话，下一通需先重启模块；请勿关闭工具箱窗口。");
             }
         }
 
