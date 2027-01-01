@@ -14,7 +14,6 @@ import androidx.compose.runtime.SideEffect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalView
 import androidx.core.view.WindowCompat
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.vogtplus.toolbox.ui.AppScaffold
@@ -27,12 +26,11 @@ class MainActivity : ComponentActivity() {
             val dark = isSystemInDarkTheme()
             VoGTTheme(darkTheme = dark) {
                 val vm: ToolboxViewModel = viewModel()
-                val view = LocalView.current
                 val activity = LocalContext.current as? ComponentActivity
                 val surface = MaterialTheme.colorScheme.surface
                 SideEffect {
                     val window = activity?.window ?: return@SideEffect
-                    val controller = WindowCompat.getInsetsController(window, view)
+                    val controller = WindowCompat.getInsetsController(window, window.decorView)
                     if (Build.VERSION.SDK_INT >= 23) {
                         window.statusBarColor = surface.toArgb()
                         controller.isAppearanceLightStatusBars = !dark
