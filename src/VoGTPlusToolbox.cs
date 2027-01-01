@@ -2833,6 +2833,14 @@ namespace VoGTPlus
                 SetAudioHint("当前没有已接通的电话。\r\n请先拨打或接听，等通话接通后再启动语音桥；自动模式下会自行启动。");
                 return;
             }
+            // The module bridge needs the Windows UAC2 playback stream to be
+            // open when its IVPCM RX path starts; open/repair the computer audio
+            // first, then launch the bridge.
+            if (!StartVoiceAudio() && !IsVoiceAudioRunning())
+            {
+                _log.Add(LogSource.Voice, "电脑音频未就绪，暂不启动模块语音桥");
+                return;
+            }
             string r = _at.Send("AT+SYSCMD=sh /data/voice_start.sh", 1800, true);
             _log.Add(LogSource.Voice, "已发送启动模块语音桥（需在通话中使用；已运行时会自动复用）");
             SetAudioHint("模块语音桥启动命令已发送。\r\n若模块首次启动语音桥，请等 1~2 秒后再拨号/接听；成功后保持常驻。\r\n" + (r.IndexOf("ERROR", StringComparison.Ordinal) >= 0 ? "AT 返回 ERROR，请检查 /data/voice_start.sh 是否存在。" : ""));
@@ -2882,10 +2890,16 @@ namespace VoGTPlus
                 _log.Add(LogSource.Voice, "检测到通话已接通");
                 if (_chkAudioAuto.Checked)
                 {
-                    if (_at.IsOpen && !_at.Busy)
-                        _at.Send("AT+SYSCMD=sh /data/voice_start.sh", 1800, true);
+                    // Open the host UAC2 audio path BEFORE launching the module
+                    // voice bridge.  The IVPCM RX downlink only arms when the
+                    // UAC playback stream is already open while the bridge
+                    // starts; otherwise calls connect but there is no remote audio.
                     if (StartVoiceAudio())
+                    {
+                        if (_at.IsOpen && !_at.Busy)
+                            _at.Send("AT+SYSCMD=sh /data/voice_start.sh", 1800, true);
                         SetAudioHint("通话中：模块语音桥保持运行，电脑音频已接通（双向）。\r\n模块麦克风（对方）→ 电脑扬声器；电脑麦克风 → 模块扬声器。\r\n下一通电话会自动复用语音桥。");
+                    }
                 }
                 else
                 {
