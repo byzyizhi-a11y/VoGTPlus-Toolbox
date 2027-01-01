@@ -236,6 +236,60 @@ namespace VoGTPlus
             return resp;
         }
 
+        /// <summary>Send a command that waits for a '>' prompt (AT+CMGS), then send the payload + Ctrl-Z.</summary>
+        public string SendPrompt(string cmd, string payload, int timeoutMs, bool log)
+        {
+            if (!IsOpen || _inSend) return "";
+            _inSend = true;
+            string resp = "";
+            try
+            {
+                if (log) _log.Add(LogSource.At, "> " + cmd);
+                _port.Write(cmd + "\r");
+                var sw = Stopwatch.StartNew();
+                while (sw.ElapsedMilliseconds < 6000)
+                {
+                    string chunk = "";
+                    try { chunk = _port.ReadExisting(); } catch { break; }
+                    if (chunk.Length > 0)
+                    {
+                        resp += chunk;
+                        if (resp.IndexOf(">") >= 0 || resp.IndexOf("ERROR", StringComparison.Ordinal) >= 0 ||
+                            resp.IndexOf("COMMAND NOT SUPPORT", StringComparison.Ordinal) >= 0) break;
+                    }
+                    Thread.Sleep(20);
+                }
+                if (resp.IndexOf(">") >= 0)
+                {
+                    if (log) _log.Add(LogSource.At, "> [PDU " + payload.Length + " hex]");
+                    _port.Write(payload + "\u001A");
+                    var sb = new StringBuilder();
+                    var sw2 = Stopwatch.StartNew();
+                    while (sw2.ElapsedMilliseconds < timeoutMs)
+                    {
+                        string chunk = "";
+                        try { chunk = _port.ReadExisting(); } catch { break; }
+                        if (chunk.Length > 0)
+                        {
+                            sb.Append(chunk);
+                            if (IsComplete(sb.ToString())) break;
+                        }
+                        Thread.Sleep(20);
+                    }
+                    Thread.Sleep(30);
+                    try { sb.Append(_port.ReadExisting()); } catch { }
+                    resp += sb.ToString();
+                }
+            }
+            catch (Exception ex)
+            {
+                _log.Add(LogSource.At, "串口错误: " + ex.Message);
+            }
+            finally { _inSend = false; }
+            HandleText(resp, log);
+            return resp;
+        }
+
         private static bool IsComplete(string s)
         {
             return s.Contains("\r\nOK\r\n") || s.Contains("\r\nERROR\r\n") ||
@@ -737,6 +791,177 @@ namespace VoGTPlus
     }
 
     // ===================== main form =====================
+    // ===================== SMS codec =====================
+    public class SmsMsg
+    {
+        public int Index;
+        public string Stat = "";
+        public string Sender = "";
+        public string Date = "";
+        public string Body = "";
+
+        public bool Unread
+        {
+            get { return Stat.IndexOf("UNREAD", StringComparison.OrdinalIgnoreCase) >= 0; }
+        }
+
+        public string StatShort
+        {
+            get
+            {
+                if (Stat.IndexOf("UNREAD", StringComparison.OrdinalIgnoreCase) >= 0) return "未读";
+                if (Stat.IndexOf("UNSENT", StringComparison.OrdinalIgnoreCase) >= 0) return "待发";
+                if (Stat.IndexOf("SENT", StringComparison.OrdinalIgnoreCase) >= 0) return "已发";
+                return "已读";
+            }
+        }
+    }
+
+    public static class SmsCodec
+    {
+        public static string ToUcs2Hex(string s)
+        {
+            byte[] b = Encoding.BigEndianUnicode.GetBytes(s ?? "");
+            var sb = new StringBuilder(b.Length * 2);
+            foreach (byte x in b) sb.Append(x.ToString("X2"));
+            return sb.ToString();
+        }
+
+        private static string BcdDigits(string digits)
+        {
+            var sb = new StringBuilder();
+            for (int i = 0; i < digits.Length; i += 2)
+            {
+                char a = digits[i];
+                char b = (i + 1 < digits.Length) ? digits[i + 1] : 'F';
+                sb.Append(b).Append(a);
+            }
+            return sb.ToString().ToUpperInvariant();
+        }
+
+        public static string BuildPdu(string number, string text, out string error)
+        {
+            error = "";
+            string raw = (number ?? "").Trim();
+            if (raw.Length == 0) { error = "号码为空"; return null; }
+            bool intl = raw.StartsWith("+");
+            var digits = new StringBuilder();
+            foreach (char ch in raw) if (ch >= '0' && ch <= '9') digits.Append(ch);
+            if (digits.Length == 0) { error = "号码格式错误（只能包含数字和开头的 +）"; return null; }
+            if (digits.Length > 20) { error = "号码超过 20 位"; return null; }
+            text = text ?? "";
+            int ucsBytes = Encoding.BigEndianUnicode.GetByteCount(text);
+            if (ucsBytes > 140) { error = "短信内容超过 70 字（暂不支持长短信）"; return null; }
+            string ud = ToUcs2Hex(text);
+            string da = BcdDigits(digits.ToString());
+            string toa = intl ? "91" : "81";
+            string tpdu = "01" + "00" + digits.Length.ToString("X2") + toa + da + "00" + "08"
+                          + ucsBytes.ToString("X2") + ud;
+            return "00" + tpdu;
+        }
+
+        public static string PduLength(string pdu)
+        {
+            return ((pdu.Length / 2) - 1).ToString();
+        }
+
+        public static List<SmsMsg> ParseCmgl(string resp)
+        {
+            var list = new List<SmsMsg>();
+            if (string.IsNullOrEmpty(resp)) return list;
+            string[] lines = resp.Replace("\r", "").Split('\n');
+            SmsMsg cur = null;
+            var body = new StringBuilder();
+            Action flush = delegate
+            {
+                if (cur != null)
+                {
+                    cur.Body = DecodeBody(body.ToString().Trim());
+                    list.Add(cur);
+                    cur = null;
+                    body.Length = 0;
+                }
+            };
+            foreach (string raw in lines)
+            {
+                string line = raw.TrimEnd();
+                if (line.StartsWith("+CMGL:"))
+                {
+                    flush();
+                    Match m = Regex.Match(line, "^\\+CMGL:\\s*(\\d+),\"([^\"]*)\",\"([^\"]*)\",[^,]*,\"(.*)\"\\s*$");
+                    if (m.Success)
+                    {
+                        cur = new SmsMsg();
+                        cur.Index = int.Parse(m.Groups[1].Value);
+                        cur.Stat = m.Groups[2].Value;
+                        cur.Sender = m.Groups[3].Value;
+                        cur.Date = m.Groups[4].Value;
+                    }
+                }
+                else if (cur != null)
+                {
+                    string t = line.Trim();
+                    if (t.Length == 0 || t == "OK" || t.StartsWith("ERROR") || t.StartsWith("+CMS")) continue;
+                    body.AppendLine(line.Trim());
+                }
+            }
+            flush();
+            return list;
+        }
+
+        public static string DecodeBody(string raw)
+        {
+            if (string.IsNullOrEmpty(raw)) return "";
+            string t = raw.Trim();
+            if (t.Length >= 4 && t.Length % 4 == 0 && Regex.IsMatch(t, "^[0-9A-Fa-f]+$"))
+            {
+                try
+                {
+                    byte[] bytes = new byte[t.Length / 2];
+                    for (int i = 0; i < bytes.Length; i++) bytes[i] = Convert.ToByte(t.Substring(i * 2, 2), 16);
+                    string s = Encoding.BigEndianUnicode.GetString(bytes);
+                    if (LooksText(s)) return s;
+                }
+                catch { }
+            }
+            return raw;
+        }
+
+        private static bool LooksText(string s)
+        {
+            if (s.Length == 0) return false;
+            foreach (char c in s)
+            {
+                if (c == '\r' || c == '\n' || c == '\t') continue;
+                if (c >= 0x20 && c <= 0x7E) continue;
+                if (c >= 0xA0 && c <= 0xFF) continue;
+                if (c >= 0x2000 && c <= 0x206F) continue;
+                if (c >= 0x3000 && c <= 0x303F) continue;
+                if (c >= 0x4E00 && c <= 0x9FFF) continue;
+                if (c >= 0xD800 && c <= 0xDFFF) continue;
+                if (c >= 0xFF00 && c <= 0xFFEF) continue;
+                if (c == 0xFFFD) continue;
+                return false;
+            }
+            return true;
+        }
+
+        public static string ParseCnum(string resp)
+        {
+            if (string.IsNullOrEmpty(resp)) return "";
+            Match m = Regex.Match(resp, "\\+CNUM:\\s*\"[^\"]*\",\"([^\"]*)\"");
+            return m.Success ? m.Groups[1].Value.Trim() : "";
+        }
+
+        public static string ParseCpms(string resp)
+        {
+            if (string.IsNullOrEmpty(resp)) return "";
+            Match m = Regex.Match(resp, "\\+CPMS:\\s*\"([^\"]*)\",(\\d+),(\\d+)");
+            if (!m.Success) return "";
+            return m.Groups[1].Value + " " + m.Groups[2].Value + "/" + m.Groups[3].Value;
+        }
+    }
+
     public class MainForm : Form
     {
         private readonly LogHub _log = new LogHub();
@@ -785,6 +1010,13 @@ namespace VoGTPlus
         private int _simPollTarget;
         // serial page
         private TextBox _txtSerial;
+        // SMS page
+        private ListView _lstSms;
+        private TextBox _txtSmsView, _txtSmsTo, _txtSmsBody;
+        private Label _lblSmsInfo, _lblSmsCount;
+        private CheckBox _chkSmsAuto;
+        private System.Windows.Forms.Timer _tSms;
+        private List<SmsMsg> _smsList = new List<SmsMsg>();
         // probe
         private List<string> _probeList;
         private int _probeIdx;
@@ -887,7 +1119,7 @@ namespace VoGTPlus
             top.Controls.Add(bStatus);
 
             _nav = new ListBox { Location = new Point(0, 70), Size = new Size(150, ClientSize.Height - 70 - 150), Anchor = AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left, BorderStyle = BorderStyle.FixedSingle, Font = new Font("Microsoft YaHei UI", 10F), ItemHeight = 34 };
-            _nav.Items.AddRange(new object[] { "设备", "SIM", "连接", "语音", "网络诊断", "AT 指令", "串口" });
+            _nav.Items.AddRange(new object[] { "设备", "SIM", "连接", "语音", "短信", "网络诊断", "AT 指令", "串口" });
             Controls.Add(_nav);
 
             _content = new Panel { Location = new Point(150, 70), Size = new Size(ClientSize.Width - 150, ClientSize.Height - 70 - 150), Anchor = AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right, BackColor = SystemColors.Control, Padding = new Padding(0), AutoScroll = false };
@@ -895,7 +1127,7 @@ namespace VoGTPlus
 
             _pages = new Panel[]
             {
-                BuildDevicePage(), BuildSimPage(), BuildConnPage(), BuildVoicePage(), BuildNetDiagPage(), BuildAtPage(), BuildSerialPage()
+                BuildDevicePage(), BuildSimPage(), BuildConnPage(), BuildVoicePage(), BuildSmsPage(), BuildNetDiagPage(), BuildAtPage(), BuildSerialPage()
             };
             foreach (var p in _pages) { p.Dock = DockStyle.Fill; p.Visible = false; _content.Controls.Add(p); }
             _pages[0].Visible = true;
@@ -939,6 +1171,7 @@ namespace VoGTPlus
                 if (i < 0 || _pages == null) return;
                 for (int k = 0; k < _pages.Length; k++) _pages[k].Visible = (k == i);
                 if (i == 1 && _at.IsOpen && !_at.Busy) RefreshSimInfo();
+                if (i == 4 && _at.IsOpen && !_at.Busy) RefreshSms();
             };
             _cmbLogFilter.SelectedIndexChanged += delegate { RebuildLogView(); };
             bClear.Click += delegate { _logBox.Clear(); };
@@ -984,6 +1217,17 @@ namespace VoGTPlus
                 }
             };
             _tStatus.Start();
+
+            _tSms = new System.Windows.Forms.Timer { Interval = 10000 };
+            _tSms.Tick += delegate
+            {
+                if (_nav != null && _nav.SelectedIndex == 4 && _chkSmsAuto != null && _chkSmsAuto.Checked &&
+                    _at.IsOpen && !_at.Busy)
+                {
+                    RefreshSms();
+                }
+            };
+            _tSms.Start();
         }
 
         // ============================================================
@@ -1409,6 +1653,166 @@ namespace VoGTPlus
         }
 
         // ============================================================
+        private Panel BuildSmsPage()
+        {
+            var p = new Panel();
+            var g = new GroupBox { Text = "收件箱", Location = new Point(10, 10), Size = new Size(930, 270) };
+            p.Controls.Add(g);
+            _lblSmsInfo = new Label { Text = "未连接", AutoSize = true, Location = new Point(10, 22), ForeColor = Color.DimGray };
+            g.Controls.Add(_lblSmsInfo);
+            var bRef = new Button { Text = "刷新短信", Location = new Point(10, 46), Size = new Size(90, 26) };
+            g.Controls.Add(bRef);
+            var bDel = new Button { Text = "删除选中", Location = new Point(106, 46), Size = new Size(90, 26) };
+            g.Controls.Add(bDel);
+            _chkSmsAuto = new CheckBox { Text = "自动刷新(10s)", AutoSize = true, Location = new Point(206, 50) };
+            g.Controls.Add(_chkSmsAuto);
+            _lstSms = new ListView
+            {
+                View = View.Details, FullRowSelect = true, HideSelection = false, MultiSelect = false,
+                Location = new Point(10, 78), Size = new Size(910, 108),
+                Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right
+            };
+            _lstSms.Columns.Add("序号", 46);
+            _lstSms.Columns.Add("状态", 54);
+            _lstSms.Columns.Add("号码", 140);
+            _lstSms.Columns.Add("时间", 150);
+            _lstSms.Columns.Add("摘要", 500);
+            g.Controls.Add(_lstSms);
+            _txtSmsView = new TextBox
+            {
+                Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical,
+                Location = new Point(10, 192), Size = new Size(910, 68),
+                Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right,
+                Font = new Font("Consolas", 9F)
+            };
+            g.Controls.Add(_txtSmsView);
+
+            var g2 = new GroupBox { Text = "发送短信", Location = new Point(10, 288), Size = new Size(930, 150) };
+            p.Controls.Add(g2);
+            g2.Controls.Add(new Label { Text = "号码", AutoSize = true, Location = new Point(10, 28) });
+            _txtSmsTo = new TextBox { Location = new Point(50, 24), Size = new Size(230, 24) };
+            g2.Controls.Add(_txtSmsTo);
+            g2.Controls.Add(new Label { Text = "内容", AutoSize = true, Location = new Point(10, 60) });
+            _txtSmsBody = new TextBox
+            {
+                Multiline = true, ScrollBars = ScrollBars.Vertical, MaxLength = 70,
+                Location = new Point(50, 56), Size = new Size(740, 54),
+                Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right
+            };
+            g2.Controls.Add(_txtSmsBody);
+            _lblSmsCount = new Label { Text = "0 / 70 字", AutoSize = true, Location = new Point(50, 116), ForeColor = Color.DimGray };
+            g2.Controls.Add(_lblSmsCount);
+            var bSend = new Button { Text = "发送短信", Location = new Point(806, 112), Size = new Size(110, 30), Anchor = AnchorStyles.Top | AnchorStyles.Right };
+            g2.Controls.Add(bSend);
+            g2.Controls.Add(new Label { Text = "中文按 UCS2 单条发送（最多 70 字）；号码可带开头 +", AutoSize = true, Location = new Point(300, 28), ForeColor = Color.DimGray });
+
+            bRef.Click += delegate { RefreshSms(); };
+            bDel.Click += delegate { DeleteSelectedSms(); };
+            bSend.Click += delegate { SendSmsFromUi(); };
+            _txtSmsBody.TextChanged += delegate { UpdateSmsCount(); };
+            _lstSms.SelectedIndexChanged += delegate { ShowSelectedSms(); };
+            return p;
+        }
+
+        private void UpdateSmsCount()
+        {
+            if (_lblSmsCount == null || _txtSmsBody == null) return;
+            int n = _txtSmsBody.TextLength;
+            _lblSmsCount.Text = n + " / 70 字";
+            _lblSmsCount.ForeColor = n > 70 ? Color.Firebrick : Color.DimGray;
+        }
+
+        private void RefreshSms()
+        {
+            if (!_at.IsOpen) { if (_lblSmsInfo != null) _lblSmsInfo.Text = "未连接"; return; }
+            if (_at.Busy) return;
+            string cnum = _at.Send("AT+CNUM", 1200, false);
+            string cpms = _at.Send("AT+CPMS?", 1200, false);
+            _at.Send("AT+CMGF=1", 800, false);
+            string resp = _at.Send("AT+CMGL=\"ALL\"", 15000, false);
+            _at.Send("AT+CMGF=0", 800, false);
+            List<SmsMsg> list = SmsCodec.ParseCmgl(resp);
+            _smsList = new List<SmsMsg>(list.OrderByDescending(m => m.Index));
+            _lstSms.BeginUpdate();
+            _lstSms.Items.Clear();
+            int unread = 0;
+            foreach (SmsMsg m in _smsList)
+            {
+                if (m.Unread) unread++;
+                var it = new ListViewItem(m.Index.ToString());
+                it.SubItems.Add(m.StatShort);
+                it.SubItems.Add(m.Sender);
+                it.SubItems.Add(m.Date);
+                string preview = (m.Body ?? "").Replace("\r", " ").Replace("\n", " ");
+                if (preview.Length > 70) preview = preview.Substring(0, 70) + "…";
+                it.SubItems.Add(preview);
+                it.Tag = m;
+                _lstSms.Items.Add(it);
+            }
+            _lstSms.EndUpdate();
+            _txtSmsView.Text = "";
+            string own = SmsCodec.ParseCnum(cnum);
+            string cp = SmsCodec.ParseCpms(cpms);
+            _lblSmsInfo.Text = "本机号码: " + (own.Length > 0 ? own : "—") + "    存储: " + (cp.Length > 0 ? cp : "—") + "    共 " + list.Count + " 条，未读 " + unread;
+            _log.Add(LogSource.At, "短信已刷新: " + list.Count + " 条（未读 " + unread + "）");
+        }
+
+        private void ShowSelectedSms()
+        {
+            if (_lstSms.SelectedItems.Count == 0) { _txtSmsView.Text = ""; return; }
+            var m = _lstSms.SelectedItems[0].Tag as SmsMsg;
+            if (m == null) return;
+            _txtSmsView.Text = "[" + m.StatShort + "] " + m.Sender + "   " + m.Date + "\r\n" + m.Body;
+        }
+
+        private void DeleteSelectedSms()
+        {
+            if (!_at.IsOpen) { _log.Add(LogSource.System, "串口未连接"); return; }
+            if (_lstSms.SelectedItems.Count == 0) { _log.Add(LogSource.System, "请先在列表中选中一条短信"); return; }
+            var m = _lstSms.SelectedItems[0].Tag as SmsMsg;
+            if (m == null) return;
+            if (MessageBox.Show(this, "删除第 " + m.Index + " 条短信（" + m.Sender + "）？", "删除短信", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+            string r = _at.Send("AT+CMGD=" + m.Index, 2000, true);
+            if (r.IndexOf("ERROR", StringComparison.Ordinal) >= 0)
+            {
+                _log.Add(LogSource.At, "删除短信失败 #" + m.Index);
+                MessageBox.Show(this, "删除失败", "删除短信", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+            else
+            {
+                _log.Add(LogSource.At, "已删除短信 #" + m.Index);
+            }
+            RefreshSms();
+        }
+
+        private void SendSmsFromUi()
+        {
+            if (!_at.IsOpen) { _log.Add(LogSource.System, "串口未连接"); return; }
+            if (_at.Busy) return;
+            string to = (_txtSmsTo.Text ?? "").Trim();
+            string body = _txtSmsBody.Text ?? "";
+            if (body.Trim().Length == 0) { MessageBox.Show(this, "短信内容为空", "发送短信", MessageBoxButtons.OK, MessageBoxIcon.Warning); return; }
+            string err;
+            string pdu = SmsCodec.BuildPdu(to, body, out err);
+            if (pdu == null) { MessageBox.Show(this, err, "发送短信", MessageBoxButtons.OK, MessageBoxIcon.Warning); return; }
+            _at.Send("AT+CMGF=0", 800, false);
+            string resp = _at.SendPrompt("AT+CMGS=" + SmsCodec.PduLength(pdu), pdu, 15000, false);
+            bool ok = resp.IndexOf("+CMGS", StringComparison.Ordinal) >= 0 && resp.IndexOf("OK", StringComparison.Ordinal) >= 0;
+            if (ok)
+            {
+                _log.Add(LogSource.At, "短信发送成功 → " + to + "（" + (body.Length > 30 ? body.Substring(0, 30) + "…" : body) + "）");
+                _txtSmsBody.Text = "";
+                RefreshSms();
+            }
+            else
+            {
+                string info = (resp ?? "").Replace("\r", " ").Replace("\n", " ").Trim();
+                if (info.Length > 300) info = info.Substring(0, 300);
+                _log.Add(LogSource.At, "短信发送失败: " + info);
+                MessageBox.Show(this, "发送失败:\n" + info, "发送短信", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+        }
+
         private Panel BuildSerialPage()
         {
             var p = new Panel();

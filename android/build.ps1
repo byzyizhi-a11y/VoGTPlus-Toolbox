@@ -88,7 +88,7 @@ if (-not (Test-Path $ks)) {
 
 $dist = Join-Path $root 'dist'
 New-Item -ItemType Directory -Force $dist | Out-Null
-$out = Join-Path $dist 'VoGTPlus-Android-v1.0.0.apk'
+$out = Join-Path $dist 'VoGTPlus-classic-v1.1.0.apk'
 
 Write-Host '--- apksigner ---'
 & "$bt\apksigner.bat" sign --ks $ks --ks-pass pass:vogtplus123 --key-pass pass:vogtplus123 `

@@ -1,5 +1,23 @@
 # Changelog
 
+## Windows v1.1.0 - 2027-01-01
+
+- New **短信** page in VoGT+ Toolbox: inbox list (index / status / sender / date / preview, newest first), full message view, refresh (manual + optional 10s auto), delete selected, send (PDU / UCS2, 70-char single segment), own number + storage/read counters.
+- Reading uses `AT+CMGF=1` + `AT+CMGL="ALL"` (UCS2 hex auto-decode), sending uses `AT+CMGF=0` + `AT+CMGS` with `>` prompt + Ctrl-Z.
+- Verified on a CMCC physical SIM: read 30 stored messages, send + receive to the SIM's own number.
+- New `AtLink.SendPrompt` helper for commands that wait for the `>` prompt.
+- `_chkSmsAuto` is off by default; reading marks messages as read (module behavior).
+
+## VoGT+ CE v2.1.0 / VoGT+ classic v1.1.0 - 2027-01-01
+
+- Renamed Android editions: **VoGT+ CE** (modern Compose UI, Android 5.0+) and **VoGT+ classic** (legacy UI, Android 4.0+). Same package (`com.vogtplus.toolbox`) and signing key, so they replace each other and cannot be installed side by side.
+- SMS on both Android editions:
+  - CE: new **短信** bottom tab (now 6 tabs: 设备/上网/短信/诊断/AT/日志); message cards, refresh/auto-refresh, reply, delete, send.
+  - classic: new SMS section (inbox list, refresh, delete by index, send).
+  - Shared Java `SmsUtil` / `SmsMsg` (PDU encoding, CMGL parsing, UCS2 decoding, CNUM/CPMS parsing) and desktop JVM unit test `SmsUtilTest`.
+  - Notes: reading marks messages read; single-segment ≤70 chars; no background new-SMS notification yet; sending depends on SIM SMSC (CMCC verified; built-in eSIM SMSC is foreign).
+- Versions / APKs: CE 2.1.0 (versionCode 3) → `VoGTPlus-CE-v2.1.0.apk`; classic 1.1.0 (versionCode 2) → `VoGTPlus-classic-v1.1.0.apk`.
+
 ## Android v2.0.0 (modern UI) - 2027-01-01
 
 - New Android 5.0+ (minSdk 21) app with **Kotlin + Jetpack Compose + Material 3** (`android-modern/`):
