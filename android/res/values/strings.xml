@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">VoGT+ Toolbox</string>
+    <string name="app_name">VoGT+ classic</string>
     <string name="section_usb">USB 模式（30=私有 / 31=ECM）</string>
     <string name="section_sim">SIM 卡槽（0=物理卡 / 1=内置卡）</string>
     <string name="section_diag">网络诊断（AT+GTCCINFO?）</string>

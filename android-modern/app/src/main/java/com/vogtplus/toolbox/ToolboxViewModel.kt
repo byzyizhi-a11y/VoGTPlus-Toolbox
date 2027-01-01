@@ -49,6 +49,13 @@ class ToolboxViewModel(application: Application) : AndroidViewModel(application)
         private set
     var message by mutableStateOf<String?>(null)
     var apn by mutableStateOf("cmnet")
+    var sms by mutableStateOf<List<SmsMsg>>(emptyList())
+        private set
+    var smsInfo by mutableStateOf("")
+        private set
+    var smsTo by mutableStateOf("")
+    var smsBody by mutableStateOf("")
+    var smsAuto by mutableStateOf(false)
     val logs = mutableStateListOf<String>()
 
     private val receiver = object : BroadcastReceiver() {
@@ -466,6 +473,87 @@ class ToolboxViewModel(application: Application) : AndroidViewModel(application)
             val a = at ?: return@runBg
             val r = a.send(c, 2000)
             ui.post { atOutput = "> $c\n" + r.trim() }
+        }
+    }
+
+    // ------------------------------------------------------------ SMS
+    fun refreshSms() {
+        if (!connected) {
+            toast("请先连接模块")
+            return
+        }
+        runBg { readSmsBlocking() }
+    }
+
+    private fun readSmsBlocking() {
+        val a = at ?: return
+        val cnum = a.send("AT+CNUM", 1200)
+        val cpms = a.send("AT+CPMS?", 1200)
+        a.send("AT+CMGF=1", 800)
+        val resp = a.send("AT+CMGL=\"ALL\"", 10000)
+        a.send("AT+CMGF=0", 800)
+        val list = SmsUtil.parseCmgl(resp)
+        val own = SmsUtil.parseCnum(cnum)
+        val cp = SmsUtil.parseCpms(cpms)
+        val unread = list.count { it.unread() }
+        ui.post {
+            sms = list.sortedByDescending { it.index }
+            smsInfo = "本机号码: " + own.ifBlank { "—" } + "   存储: " + cp.ifBlank { "—" } +
+                    "   共 " + list.size + " 条，未读 " + unread
+        }
+        logLine("短信已刷新: " + list.size + " 条（未读 " + unread + "）")
+    }
+
+    fun sendSms() {
+        if (!connected) {
+            toast("请先连接模块")
+            return
+        }
+        val to = smsTo.trim()
+        val body = smsBody
+        if (to.isEmpty()) {
+            toast("请输入号码")
+            return
+        }
+        if (body.trim().isEmpty()) {
+            toast("短信内容为空")
+            return
+        }
+        runBg {
+            val a = at ?: return@runBg
+            val pdu: String
+            try {
+                pdu = SmsUtil.buildPdu(to, body)
+            } catch (e: Exception) {
+                toast(e.message ?: "号码/内容有误")
+                return@runBg
+            }
+            a.send("AT+CMGF=0", 800)
+            val resp = a.sendPrompt("AT+CMGS=" + SmsUtil.pduLength(pdu), pdu, 12000)
+            val ok = resp.contains("+CMGS") && resp.contains("OK")
+            if (ok) {
+                logLine("短信发送成功 → " + to)
+                ui.post { smsBody = "" }
+                toast("短信已发送")
+                readSmsBlocking()
+            } else {
+                val info = AtParse.firstLine(resp)
+                logLine("短信发送失败: " + info)
+                toast("短信发送失败: " + info)
+            }
+        }
+    }
+
+    fun deleteSms(index: Int) {
+        if (!connected) {
+            toast("请先连接模块")
+            return
+        }
+        runBg {
+            val a = at ?: return@runBg
+            val r = a.send("AT+CMGD=" + index, 1500)
+            logLine("删除短信 #" + index + " -> " + AtParse.firstLine(r))
+            readSmsBlocking()
         }
     }
 

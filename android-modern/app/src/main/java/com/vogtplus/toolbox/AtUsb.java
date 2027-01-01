@@ -143,6 +143,63 @@ public class AtUsb {
         return sb.toString();
     }
 
+    /**
+     * Send a command that waits for the '>' prompt (AT+CMGS), then send the PDU payload
+     * followed by Ctrl-Z and read the final response.
+     */
+    public String sendPrompt(String cmd, String payload, int timeoutMs) {
+        if (conn == null || epIn == null || epOut == null) return "";
+        StringBuilder sb = new StringBuilder();
+        synchronized (writeLock) {
+            byte[] data = (cmd + "\r").getBytes();
+            try {
+                conn.bulkTransfer(epOut, data, data.length, 1500);
+            } catch (Throwable t) {
+                return "";
+            }
+            byte[] buf = new byte[4096];
+            boolean prompt = false;
+            long end = System.currentTimeMillis() + 6000;
+            while (System.currentTimeMillis() < end) {
+                int n;
+                try {
+                    n = conn.bulkTransfer(epIn, buf, buf.length, 120);
+                } catch (Throwable t) {
+                    break;
+                }
+                if (n > 0) {
+                    sb.append(new String(buf, 0, n));
+                    String cur = sb.toString();
+                    if (cur.contains(">") || cur.contains("ERROR") || cur.contains("COMMAND NOT SUPPORT")) {
+                        prompt = cur.contains(">");
+                        break;
+                    }
+                }
+            }
+            if (!prompt) return sb.toString();
+            try {
+                byte[] p = (payload + "\u001A").getBytes();
+                conn.bulkTransfer(epOut, p, p.length, 1500);
+            } catch (Throwable t) {
+                return sb.toString();
+            }
+            long end2 = System.currentTimeMillis() + timeoutMs;
+            while (System.currentTimeMillis() < end2) {
+                int n;
+                try {
+                    n = conn.bulkTransfer(epIn, buf, buf.length, 120);
+                } catch (Throwable t) {
+                    break;
+                }
+                if (n > 0) {
+                    sb.append(new String(buf, 0, n));
+                    if (isComplete(sb.toString())) break;
+                }
+            }
+        }
+        return sb.toString();
+    }
+
     private static boolean isComplete(String s) {
         if (s.contains("\r\nOK\r\n") || s.contains("\r\nERROR\r\n")) return true;
         if (s.contains("+CME ERROR") || s.contains("+CMS ERROR") || s.contains("NO CARRIER")) return true;

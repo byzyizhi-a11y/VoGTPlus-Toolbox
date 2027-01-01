@@ -18,6 +18,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Build
+import androidx.compose.material.icons.filled.Email
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.List
@@ -55,6 +56,7 @@ private data class TabItem(val label: String, val icon: ImageVector)
 private val tabs = listOf(
     TabItem("设备", Icons.Default.Home),
     TabItem("上网", Icons.Default.Send),
+    TabItem("短信", Icons.Default.Email),
     TabItem("诊断", Icons.Default.Info),
     TabItem("AT", Icons.Default.List),
     TabItem("日志", Icons.Default.Build)
@@ -94,8 +96,9 @@ fun AppScaffold(vm: ToolboxViewModel, onStartEcm: () -> Unit) {
             when (tab) {
                 0 -> DeviceScreen(vm)
                 1 -> NetworkScreen(vm, onStartEcm)
-                2 -> DiagScreen(vm)
-                3 -> AtScreen(vm)
+                2 -> SmsScreen(vm)
+                3 -> DiagScreen(vm)
+                4 -> AtScreen(vm)
                 else -> LogScreen(vm)
             }
         }
@@ -124,7 +127,7 @@ private fun AppHeader(vm: ToolboxViewModel) {
                 Spacer(modifier = Modifier.width(8.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        "VoGT+ Toolbox",
+                        "VoGT+ CE",
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.SemiBold
                     )

@@ -1,5 +1,6 @@
 package com.vogtplus.toolbox.ui
 
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -23,6 +24,9 @@ import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Send
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -42,12 +46,15 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.runtime.LaunchedEffect
 import com.vogtplus.toolbox.AtParse
 import com.vogtplus.toolbox.HotspotHelper
+import com.vogtplus.toolbox.SmsMsg
 import com.vogtplus.toolbox.ToolboxViewModel
+import kotlinx.coroutines.delay
 
 @Composable
 fun DeviceScreen(vm: ToolboxViewModel) {
@@ -64,7 +71,7 @@ fun DeviceScreen(vm: ToolboxViewModel) {
                     subtitle = if (vm.usbPresent) "已发现模块，请授权 USB 后连接" else "未发现模块（VID_2CA3 PID_4009）"
                 ) {
                     Text(
-                        "用 OTG 把 DJI Cellular Dongle 2 接到平板，点右上角“连接”并允许 USB 权限；连接后会自动执行 ATI → AT → ATE0 唤醒。",
+                        "用 OTG 把 DJI Cellular Dongle 2 接到设备，点右上角“连接”并允许 USB 权限；连接后会自动执行 ATI → AT → ATE0 唤醒。",
                         style = MaterialTheme.typography.bodySmall
                     )
                     Row(
@@ -470,6 +477,134 @@ fun LogScreen(vm: ToolboxViewModel) {
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(vertical = 2.dp)
                 )
+            }
+        }
+    }
+}
+
+@Composable
+fun SmsScreen(vm: ToolboxViewModel) {
+    LaunchedEffect(vm.connected, vm.smsAuto) {
+        if (vm.connected) vm.refreshSms()
+        if (vm.smsAuto) {
+            while (true) {
+                delay(10000)
+                if (vm.connected) vm.refreshSms()
+            }
+        }
+    }
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        item {
+            SectionCard("收件箱", subtitle = vm.smsInfo.ifBlank { "点击“刷新”读取短信（AT+CMGL）" }) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick = { vm.refreshSms() }, enabled = vm.connected) {
+                        Icon(Icons.Default.Refresh, contentDescription = null)
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("刷新")
+                    }
+                    Checkbox(checked = vm.smsAuto, onCheckedChange = { vm.smsAuto = it })
+                    Text("自动刷新(10s)", style = MaterialTheme.typography.bodySmall)
+                }
+                Text(
+                    "读取短信会把未读标记为已读（模块行为）；发送用 UCS2 单条，最多 70 字。",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+        item {
+            SectionCard("发送短信") {
+                OutlinedTextField(
+                    value = vm.smsTo,
+                    onValueChange = { vm.smsTo = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text("号码（可带开头 +）") },
+                    singleLine = true
+                )
+                OutlinedTextField(
+                    value = vm.smsBody,
+                    onValueChange = { if (it.length <= 70) vm.smsBody = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text("内容") },
+                    minLines = 2,
+                    maxLines = 4
+                )
+                Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        "${vm.smsBody.length} / 70 字",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Button(onClick = { vm.sendSms() }, enabled = vm.connected) {
+                        Icon(Icons.Default.Send, contentDescription = null)
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("发送短信")
+                    }
+                }
+            }
+        }
+        if (vm.sms.isEmpty()) {
+            item {
+                SectionCard("短信") {
+                    Text(
+                        if (vm.connected) "没有短信，或还没刷新。" else "请先连接模块。",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                }
+            }
+        } else {
+            items(vm.sms, key = { it.index }) { m ->
+                SmsCard(m, onDelete = { vm.deleteSms(m.index) }, onReply = { vm.smsTo = m.sender })
+            }
+        }
+    }
+}
+
+@Composable
+private fun SmsCard(m: SmsMsg, onDelete: () -> Unit, onReply: () -> Unit) {
+    var expanded by remember { mutableStateOf(false) }
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)
+    ) {
+        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    (if (m.unread()) "● " else "") + m.sender,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = if (m.unread()) FontWeight.Bold else FontWeight.Medium,
+                    color = if (m.unread()) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                    modifier = Modifier.weight(1f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    m.statusLabel(),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (m.unread()) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            Text(
+                m.date,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Text(
+                m.body,
+                style = MaterialTheme.typography.bodyMedium,
+                maxLines = if (expanded) 20 else 5,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.clickable { expanded = !expanded }
+            )
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                TextButton(onClick = onReply) { Text("回复") }
+                TextButton(onClick = onDelete) { Text("删除") }
             }
         }
     }

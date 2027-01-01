@@ -40,7 +40,9 @@ public class MainActivity extends Activity {
 
     private TextView statusView, deviceInfoView, simInfoView, diagInfoView,
             netInfoView, ecmInfoView, hotspotInfoView, atOutView, logView;
+    private TextView smsInfoView, smsListView;
     private EditText apnEdit, atCmdEdit;
+    private EditText smsIndexEdit, smsToEdit, smsBodyEdit;
 
     private BroadcastReceiver usbRx;
     private int reconnectTries;
@@ -66,6 +68,11 @@ public class MainActivity extends Activity {
         logView = (TextView) findViewById(R.id.log);
         apnEdit = (EditText) findViewById(R.id.apn);
         atCmdEdit = (EditText) findViewById(R.id.atCmd);
+        smsInfoView = (TextView) findViewById(R.id.smsInfo);
+        smsListView = (TextView) findViewById(R.id.smsList);
+        smsIndexEdit = (EditText) findViewById(R.id.smsIndex);
+        smsToEdit = (EditText) findViewById(R.id.smsTo);
+        smsBodyEdit = (EditText) findViewById(R.id.smsBody);
 
         usb = (UsbManager) getSystemService(Context.USB_SERVICE);
 
@@ -188,6 +195,21 @@ public class MainActivity extends Activity {
         ((Button) findViewById(R.id.btnClear)).setOnClickListener(new View.OnClickListener() {
             public void onClick(View v) {
                 logView.setText("");
+            }
+        });
+        ((Button) findViewById(R.id.btnSmsRefresh)).setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                refreshSms();
+            }
+        });
+        ((Button) findViewById(R.id.btnSmsDel)).setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                deleteSms();
+            }
+        });
+        ((Button) findViewById(R.id.btnSmsSend)).setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                sendSms();
             }
         });
 
@@ -594,6 +616,103 @@ public class MainActivity extends Activity {
                 if (a == null) return;
                 String r = a.send(cmd, 2000);
                 setText(atOutView, "> " + cmd + "\n" + r.trim());
+            }
+        });
+    }
+
+    // ------------------------------------------------------------ SMS
+    private void refreshSms() {
+        if (!checkAt()) return;
+        runBg(new Runnable() {
+            public void run() {
+                readSmsBlocking();
+            }
+        });
+    }
+
+    private void readSmsBlocking() {
+        AtUsb a = at;
+        if (a == null) return;
+        String cnum = a.send("AT+CNUM", 1200);
+        String cpms = a.send("AT+CPMS?", 1200);
+        a.send("AT+CMGF=1", 800);
+        String resp = a.send("AT+CMGL=\"ALL\"", 10000);
+        a.send("AT+CMGF=0", 800);
+        java.util.List<SmsMsg> list = SmsUtil.parseCmgl(resp);
+        String own = SmsUtil.parseCnum(cnum);
+        String cp = SmsUtil.parseCpms(cpms);
+        int unread = 0;
+        for (int i = 0; i < list.size(); i++) {
+            if (list.get(i).unread()) unread++;
+        }
+        StringBuilder sb = new StringBuilder();
+        for (int i = list.size() - 1; i >= 0; i--) {
+            SmsMsg m = list.get(i);
+            sb.append("#").append(m.index).append(" [").append(m.statusLabel()).append("] ")
+                    .append(m.sender).append("  ").append(m.date).append("\n")
+                    .append(m.body).append("\n\n");
+        }
+        setText(smsInfoView, "本机号码: " + (own.length() > 0 ? own : "—") + "   存储: " + (cp.length() > 0 ? cp : "—")
+                + "   共 " + list.size() + " 条，未读 " + unread);
+        setText(smsListView, sb.length() == 0 ? "（没有短信）" : sb.toString().trim());
+        AppLog.d("短信已刷新: " + list.size() + " 条（未读 " + unread + "）");
+    }
+
+    private void sendSms() {
+        if (!checkAt()) return;
+        final String to = smsToEdit.getText().toString().trim();
+        final String body = smsBodyEdit.getText().toString();
+        if (to.length() == 0) {
+            AppLog.d("短信: 请输入号码");
+            return;
+        }
+        if (body.trim().length() == 0) {
+            AppLog.d("短信: 内容为空");
+            return;
+        }
+        runBg(new Runnable() {
+            public void run() {
+                AtUsb a = at;
+                if (a == null) return;
+                String pdu;
+                try {
+                    pdu = SmsUtil.buildPdu(to, body);
+                } catch (Exception e) {
+                    AppLog.d("短信: " + e.getMessage());
+                    return;
+                }
+                a.send("AT+CMGF=0", 800);
+                String resp = a.sendPrompt("AT+CMGS=" + SmsUtil.pduLength(pdu), pdu, 12000);
+                boolean ok = resp.contains("+CMGS") && resp.contains("OK");
+                if (ok) {
+                    AppLog.d("短信发送成功 -> " + to);
+                    runOnUiThread(new Runnable() {
+                        public void run() {
+                            smsBodyEdit.setText("");
+                        }
+                    });
+                    readSmsBlocking();
+                } else {
+                    AppLog.d("短信发送失败: " + firstLine(resp));
+                }
+            }
+        });
+    }
+
+    private void deleteSms() {
+        if (!checkAt()) return;
+        final String idx = smsIndexEdit.getText().toString().trim();
+        if (idx.length() == 0) {
+            AppLog.d("短信: 请输入要删除的序号");
+            return;
+        }
+        runBg(new Runnable() {
+            public void run() {
+                AtUsb a = at;
+                if (a == null) return;
+                String r = a.send("AT+CMGD=" + idx, 2000);
+                AppLog.d("删除短信 #" + idx + " -> " + firstLine(r));
+                readSmsBlocking();
             }
         });
     }
