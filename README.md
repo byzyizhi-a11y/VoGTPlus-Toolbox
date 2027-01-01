@@ -24,7 +24,7 @@ Windows 端的 4G 模块管理与诊断工具，主要面向 **DJI Cellular Dong
 
 ## 🚀 快速开始
 
-1. 在本仓库的 **Releases** 页面下载 `VoGT+ Toolbox.exe` 和 `VoGT+ Driver Installer.exe`，放在**同一目录**。
+1. 在本仓库的 **Releases** 页面下载 `VoGTPlus-Toolbox-v1.0.0-win-x64.zip` 并解压（内含 `VoGT+ Toolbox.exe`、`VoGT+ Driver Installer.exe` 和使用说明），放在**同一目录**。也可以单独下载 `VoGTPlus_Toolbox.exe` / `VoGTPlus_Driver_Installer.exe`（下好后改名回 `VoGT+ Toolbox.exe` / `VoGT+ Driver Installer.exe` 即可）。
 2. 插入模块（USB `VID_2CA3 PID_4009`）。
 3. 运行 **`VoGT+ Driver Installer.exe`**，UAC 点“是”。完成后如果设备没立即生效，拔插模块或重启后再运行一次。
    - 安装后“设备管理器 → 端口”应出现 `Qualcomm HS-USB AT Port 9003 (COMx)`（甚至两个：MI_02 与 MI_03）。
