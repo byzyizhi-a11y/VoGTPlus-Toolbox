@@ -1,0 +1,15 @@
+# Build output
+dist/
+*.exe
+*.log
+
+# Third-party driver binaries extracted locally for building the driver installer.
+# They are NOT redistributed with this repository - see scripts/extract-drivers.ps1
+src/driver_installer/drv/
+
+# IDE / user files
+.vs/
+*.user
+*.suo
+bin/
+obj/

@@ -1,0 +1,1973 @@
+// VoGT+ Toolbox (V1.0, Windows-first redesign)
+// Target: DJI Cellular Dongle 2 (IG831T) / Fibocom NL668T-GL / Qualcomm MDM9607 (9x07)
+// Layout: top bar + left navigation + bottom live log.
+// Pages: 设备 / 连接 / 语音 / 网络诊断 / AT 指令 / 串口
+// Extra: --selftest <outfile> runs headless AT diagnostics (for verification).
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.Globalization;
+using System.IO;
+using System.IO.Ports;
+using System.Linq;
+using System.Management;
+using System.Net;
+using System.Net.NetworkInformation;
+using System.Net.Sockets;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Web.Script.Serialization;
+using System.Windows.Forms;
+
+namespace VoGTPlus
+{
+    // ===================== logging =====================
+    public enum LogSource { At = 0, Device = 1, Net = 2, Voice = 3, System = 4 }
+
+    public class LogEntry
+    {
+        public DateTime Time;
+        public LogSource Source;
+        public string Text;
+    }
+
+    public class LogHub
+    {
+        private readonly List<LogEntry> _entries = new List<LogEntry>();
+        private readonly object _lock = new object();
+        public event Action<LogEntry> Added;
+
+        public void Add(LogSource src, string text)
+        {
+            var e = new LogEntry { Time = DateTime.Now, Source = src, Text = text ?? "" };
+            lock (_lock)
+            {
+                _entries.Add(e);
+                if (_entries.Count > 3000) _entries.RemoveRange(0, 500);
+            }
+            var h = Added;
+            if (h != null) h(e);
+        }
+
+        public List<LogEntry> Snapshot()
+        {
+            lock (_lock) { return new List<LogEntry>(_entries); }
+        }
+    }
+
+    // ===================== persistence =====================
+    public class Settings
+    {
+        public string LastPort = "";
+        public string Apn = "cmnet";
+        public int Cid = 1;
+        public string Number = "10086";
+        public bool AutoStatus = true;
+        public bool Notify = true;
+    }
+
+    public class PersistData
+    {
+        public Settings Settings = new Settings();
+        public List<string> Favorites = new List<string>();
+        public List<string> History = new List<string>();
+    }
+
+    public static class Store
+    {
+        public static readonly string Dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "VoGTPlus");
+        private static readonly JavaScriptSerializer Ser = new JavaScriptSerializer();
+
+        public static PersistData Load()
+        {
+            try
+            {
+                string f = Path.Combine(Dir, "config.json");
+                if (File.Exists(f))
+                {
+                    var d = Ser.Deserialize<PersistData>(File.ReadAllText(f, Encoding.UTF8));
+                    if (d != null)
+                    {
+                        if (d.Settings == null) d.Settings = new Settings();
+                        if (d.Favorites == null) d.Favorites = new List<string>();
+                        if (d.History == null) d.History = new List<string>();
+                        return d;
+                    }
+                }
+            }
+            catch { }
+            return new PersistData();
+        }
+
+        public static void Save(PersistData d)
+        {
+            try
+            {
+                Directory.CreateDirectory(Dir);
+                File.WriteAllText(Path.Combine(Dir, "config.json"), Ser.Serialize(d), Encoding.UTF8);
+            }
+            catch { }
+        }
+    }
+
+    // ===================== serial / AT =====================
+    public class PortDesc
+    {
+        public string Port = "";
+        public string Name = "";
+        public string PnpId = "";
+        public string Kind = "";
+        public string Interface = "";
+    }
+
+    public class AtLink
+    {
+        private readonly LogHub _log;
+        private SerialPort _port;
+        private bool _inSend;
+        private string _lastClip = "";
+
+        public event Action<string> RingDetected;
+        public event Action<string> ClipDetected;
+        public event Action CallEnded;
+
+        public AtLink(LogHub log) { _log = log; }
+
+        public bool IsOpen { get { return _port != null && _port.IsOpen; } }
+        public bool Busy { get { return _inSend; } }
+        public string PortName { get { return _port != null ? _port.PortName : ""; } }
+
+        public bool Open(string name)
+        {
+            Close();
+            try
+            {
+                var p = new SerialPort(name, 115200, Parity.None, 8, StopBits.One);
+                p.ReadTimeout = 100;
+                p.WriteTimeout = 800;
+                p.Handshake = Handshake.None;
+                p.DtrEnable = true;
+                p.RtsEnable = true;
+                p.Encoding = Encoding.ASCII;
+                p.Open();
+                _port = p;
+                try { _port.DiscardInBuffer(); } catch { }
+                _log.Add(LogSource.Device, "已打开串口 " + name + "，执行唤醒序列 ATI → AT → ATE0");
+                Send("ATI", 2000, true);
+                string r = Send("AT", 1500, true);
+                if (r.IndexOf("OK", StringComparison.Ordinal) < 0)
+                {
+                    Thread.Sleep(200);
+                    r = Send("AT", 1500, true);
+                }
+                if (r.IndexOf("OK", StringComparison.Ordinal) < 0)
+                {
+                    _log.Add(LogSource.Device, "串口已打开但模块无响应（未就绪或被其它程序占用）");
+                    Close();
+                    return false;
+                }
+                Send("ATE0", 800, true);
+                _log.Add(LogSource.Device, "已连接 " + name);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                _log.Add(LogSource.Device, "打开串口失败: " + ex.Message);
+                Close();
+                return false;
+            }
+        }
+
+        public void Close()
+        {
+            try
+            {
+                if (_port != null)
+                {
+                    if (_port.IsOpen) _port.Close();
+                    _port.Dispose();
+                }
+            }
+            catch { }
+            _port = null;
+        }
+
+        public string Send(string cmd, int timeoutMs)
+        {
+            return Send(cmd, timeoutMs, true);
+        }
+
+        public string Send(string cmd, int timeoutMs, bool log)
+        {
+            if (!IsOpen) { return ""; }
+            if (_inSend) return "";
+            _inSend = true;
+            string resp = "";
+            try
+            {
+                if (log) _log.Add(LogSource.At, "> " + cmd);
+                _port.Write(cmd + "\r");
+                var sb = new StringBuilder();
+                var sw = Stopwatch.StartNew();
+                while (sw.ElapsedMilliseconds < timeoutMs)
+                {
+                    string chunk = "";
+                    try { chunk = _port.ReadExisting(); } catch { break; }
+                    if (chunk.Length > 0)
+                    {
+                        sb.Append(chunk);
+                        if (IsComplete(sb.ToString())) break;
+                    }
+                    Thread.Sleep(20);
+                }
+                Thread.Sleep(25);
+                try { sb.Append(_port.ReadExisting()); } catch { }
+                resp = sb.ToString();
+            }
+            catch (Exception ex)
+            {
+                _log.Add(LogSource.At, "串口错误: " + ex.Message);
+            }
+            finally { _inSend = false; }
+            HandleText(resp, log);
+            return resp;
+        }
+
+        private static bool IsComplete(string s)
+        {
+            return s.Contains("\r\nOK\r\n") || s.Contains("\r\nERROR\r\n") ||
+                   s.Contains("NO CARRIER") || s.Contains("COMMAND NOT SUPPORT") ||
+                   s.Contains("+CME ERROR") || s.Contains("+CMS ERROR") ||
+                   s.Contains("NO DIALTONE") || s.Contains("BUSY") || s.Contains("NO ANSWER");
+        }
+
+        private void HandleText(string text, bool log)
+        {
+            if (string.IsNullOrEmpty(text)) return;
+            foreach (string raw in text.Replace("\r", "").Split('\n'))
+            {
+                string line = raw.Trim();
+                if (line.Length == 0) continue;
+                if (log) _log.Add(LogSource.At, "  " + line);
+                if (line == "RING")
+                {
+                    var h = RingDetected;
+                    if (h != null) h(_lastClip);
+                }
+                else if (line.StartsWith("+CLIP:"))
+                {
+                    var m = Regex.Match(line, "\"([^\"]*)\"");
+                    if (m.Success) _lastClip = m.Groups[1].Value;
+                    var c = ClipDetected;
+                    if (c != null) c(_lastClip);
+                }
+                else if (line == "NO CARRIER" || line == "BUSY" || line == "NO ANSWER")
+                {
+                    var e = CallEnded;
+                    if (e != null) e();
+                    _lastClip = "";
+                }
+            }
+        }
+
+        public void PollIdle()
+        {
+            if (_inSend || !IsOpen) return;
+            try
+            {
+                string s = _port.ReadExisting();
+                if (s.Length > 0) HandleText(s, true);
+            }
+            catch (Exception ex)
+            {
+                _log.Add(LogSource.At, "串口错误: " + ex.Message);
+                Close();
+            }
+        }
+
+        public static string FindAtPort()
+        {
+            try
+            {
+                using (var s = new ManagementObjectSearcher("SELECT Name, PNPDeviceID FROM Win32_PnPEntity WHERE PNPDeviceID LIKE '%VID_2CA3&PID_4009&MI_02%'"))
+                {
+                    foreach (ManagementObject mo in s.Get())
+                    {
+                        string name = Convert.ToString(mo["Name"]);
+                        var m = Regex.Match(name ?? "", @"\(COM(\d+)\)");
+                        if (m.Success) return "COM" + m.Groups[1].Value;
+                    }
+                }
+                using (var s2 = new ManagementObjectSearcher("SELECT Name, PNPDeviceID FROM Win32_PnPEntity WHERE PNPDeviceID LIKE '%VID_2CA3&PID_4009%'"))
+                {
+                    foreach (ManagementObject mo in s2.Get())
+                    {
+                        string name = Convert.ToString(mo["Name"]);
+                        if (name == null || name.IndexOf("AT Port", StringComparison.OrdinalIgnoreCase) < 0) continue;
+                        var m = Regex.Match(name, @"\(COM(\d+)\)");
+                        if (m.Success) return "COM" + m.Groups[1].Value;
+                    }
+                }
+            }
+            catch { }
+            return null;
+        }
+
+        public static List<PortDesc> ListPorts()
+        {
+            var list = new List<PortDesc>();
+            try
+            {
+                using (var s = new ManagementObjectSearcher("SELECT Name, PNPDeviceID FROM Win32_PnPEntity WHERE Name LIKE '%(COM%'"))
+                {
+                    foreach (ManagementObject mo in s.Get())
+                    {
+                        string name = Convert.ToString(mo["Name"]);
+                        string pnp = Convert.ToString(mo["PNPDeviceID"]);
+                        var m = Regex.Match(name ?? "", @"\(COM(\d+)\)");
+                        if (!m.Success) continue;
+                        var pd = new PortDesc { Port = "COM" + m.Groups[1].Value, Name = name ?? "", PnpId = pnp ?? "", Kind = "其它" };
+                        var mi = Regex.Match(pd.PnpId, @"&MI_(\d+)", RegexOptions.IgnoreCase);
+                        if (mi.Success)
+                        {
+                            int n = 0;
+                            int.TryParse(mi.Groups[1].Value, out n);
+                            pd.Interface = "MI_0" + n;
+                            if (pd.PnpId.IndexOf("VID_2CA3&PID_4009", StringComparison.OrdinalIgnoreCase) >= 0)
+                            {
+                                if (n == 0) pd.Kind = "DIAG";
+                                else if (n == 2) pd.Kind = "AT";
+                                else if (n == 6) pd.Kind = "ADB";
+                                else if (n == 7) pd.Kind = "UAC2";
+                                else pd.Kind = "模块其它";
+                            }
+                        }
+                        list.Add(pd);
+                    }
+                }
+            }
+            catch { }
+            foreach (string p in SerialPort.GetPortNames())
+            {
+                bool found = false;
+                foreach (var pd in list) { if (pd.Port == p) { found = true; break; } }
+                if (!found) list.Add(new PortDesc { Port = p, Name = p, PnpId = "", Kind = "其它", Interface = "" });
+            }
+            list.Sort(delegate(PortDesc a, PortDesc b) { return string.Compare(a.Port, b.Port, StringComparison.OrdinalIgnoreCase); });
+            return list;
+        }
+
+        public static List<string> ListModuleInterfaces()
+        {
+            var list = new List<string>();
+            try
+            {
+                using (var s = new ManagementObjectSearcher("SELECT Name, PNPDeviceID FROM Win32_PnPEntity WHERE PNPDeviceID LIKE '%VID_2CA3%'"))
+                {
+                    foreach (ManagementObject mo in s.Get())
+                    {
+                        string name = Convert.ToString(mo["Name"]);
+                        string pnp = Convert.ToString(mo["PNPDeviceID"]);
+                        string mi = "";
+                        var m = Regex.Match(pnp ?? "", @"&MI_(\d+)", RegexOptions.IgnoreCase);
+                        if (m.Success) mi = "MI_0" + m.Groups[1].Value;
+                        list.Add("  " + mi + "  |  " + (name ?? "") + "  |  " + (pnp ?? ""));
+                    }
+                }
+            }
+            catch { }
+            return list;
+        }
+    }
+
+    // ===================== device info =====================
+    public class DeviceSnapshot
+    {
+        public string Port = "—";
+        public string Manufacturer = "", Model = "", Revision = "", Imei = "", Iccid = "";
+        public string Sim = "—", Operator = "";
+        public string SimSlot = "—";
+        public static string SimSlotName(string s)
+        {
+            if (s == "0") return "物理 SIM";
+            if (s == "1") return "内置 SIM";
+            return s;
+        }
+        public string SignalShort = "—";
+        public int Rssi = -1;
+        public string Reg = "—", RegShort = "—";
+        public string UsbMode = "—", Adb = "—";
+        public string Gtr = "—", Ip = "";
+        public string Pdp = "—";
+        public string CidIp = "";
+
+        public string RenderStatus()
+        {
+            string slotTag = SimSlot == "0" ? "(槽0·物理)" : SimSlot == "1" ? "(槽1·内置)" : "";
+            string s = "SIM:" + Sim + slotTag + " | 信号:" + SignalShort + " | 注册:" + RegShort + " | 数据:" + Gtr +
+                       (Ip.Length > 0 ? " IP=" + Ip : "") + " | USB:" + UsbMode + " | ADB:" + Adb;
+            if (Operator.Length > 0) s += " | " + Operator;
+            return s;
+        }
+
+        public string RenderModelLine()
+        {
+            return "型号: " + (Model.Length > 0 ? Model : "—") + (Revision.Length > 0 ? "  |  " + Revision : "");
+        }
+
+        public string RenderDeviceText()
+        {
+            var sb = new StringBuilder();
+            sb.AppendLine("串口: " + Port);
+            sb.AppendLine("厂商: " + (Manufacturer.Length > 0 ? Manufacturer : "—"));
+            sb.AppendLine("型号: " + (Model.Length > 0 ? Model : "—"));
+            sb.AppendLine("版本: " + (Revision.Length > 0 ? Revision : "—"));
+            sb.AppendLine("IMEI: " + (Imei.Length > 0 ? Imei : "—"));
+            sb.AppendLine("ICCID: " + (Iccid.Length > 0 ? Iccid : "—"));
+            sb.AppendLine("SIM: " + Sim);
+            sb.AppendLine("SIM 卡槽: " + (SimSlot == "—" ? "—" : (SimSlot + "（" + SimSlotName(SimSlot) + "）")));
+            sb.AppendLine("信号: " + (Rssi >= 0 ? ("CSQ " + Rssi + " → " + SignalShort) : SignalShort));
+            sb.AppendLine("注册: " + Reg);
+            sb.AppendLine("运营商: " + (Operator.Length > 0 ? Operator : "—"));
+            sb.AppendLine("USB 模式: " + UsbMode + (UsbMode == "31" ? "（ECM）" : UsbMode == "30" ? "（大疆私有）" : ""));
+            sb.AppendLine("ADB: " + Adb);
+            sb.AppendLine("数据: " + Gtr + (Ip.Length > 0 ? "  IP=" + Ip : ""));
+            sb.AppendLine("PDP: " + Pdp);
+            sb.AppendLine("CID1 地址: " + (CidIp.Length > 0 ? CidIp : "—"));
+            return sb.ToString();
+        }
+    }
+
+    public static class DeviceOps
+    {
+        public static string Val(string s, string pattern)
+        {
+            var m = Regex.Match(s ?? "", pattern);
+            return m.Success ? m.Groups[1].Value.Trim() : "";
+        }
+
+        public static string ParseCsq(string csq, out int rssiOut)
+        {
+            rssiOut = -1;
+            var m = Regex.Match(csq ?? "", @"\+CSQ:\s*(\d+),(\d+)");
+            if (!m.Success) return "—";
+            int r = int.Parse(m.Groups[1].Value);
+            rssiOut = r;
+            if (r >= 0 && r <= 31) return (-113 + 2 * r) + " dBm";
+            return "未知";
+        }
+
+        public static string ParseReg(string resp, out string shortOut)
+        {
+            shortOut = "—";
+            var m = Regex.Match(resp ?? "", @"\+C(?:E|G)?REG:\s*\d+,(\d+)");
+            if (!m.Success) return "—";
+            int s;
+            if (!int.TryParse(m.Groups[1].Value, out s)) return "—";
+            string[] names = { "未注册", "已注册(本地)", "搜索中", "注册被拒绝", "未知", "已注册(漫游)" };
+            if (s < 0 || s >= names.Length) return "—";
+            shortOut = names[s];
+            return names[s];
+        }
+
+        public static void ParseGtr(string resp, out string state, out string ip)
+        {
+            state = "—";
+            ip = "";
+            var m = Regex.Match(resp ?? "", @"\+GTRNDIS:\s*(\d+)");
+            if (!m.Success) return;
+            state = m.Groups[1].Value;
+            if (state != "0")
+            {
+                var mi = Regex.Match(resp, @"""([0-9.]+)""");
+                if (mi.Success) ip = mi.Groups[1].Value;
+            }
+        }
+
+        public static DeviceSnapshot ReadAll(AtLink at)
+        {
+            var s = new DeviceSnapshot();
+            s.Port = at.PortName;
+            string ati = at.Send("ATI", 1200, false);
+            s.Manufacturer = Val(ati, @"Manufacturer:\s*([^\r\n]+)");
+            s.Model = Val(ati, @"Model:\s*([^\r\n]+)");
+            s.Revision = Val(ati, @"Revision:\s*([^\r\n]+)");
+            s.Imei = Val(ati, @"IMEI:\s*(\d+)");
+            if (s.Revision.Length == 0)
+            {
+                string gm = at.Send("AT+CGMR", 1200, false);
+                s.Revision = Val(gm, @"([0-9][0-9A-Za-z._-]+)");
+            }
+            if (s.Imei.Length == 0) s.Imei = Val(at.Send("AT+CGSN", 1200, false), @"(\d{14,16})");
+            s.Iccid = Val(at.Send("AT+CCID", 1200, false), @"\+CCID:\s*([0-9A-Fa-f]+)");
+            s.Sim = Val(at.Send("AT+CPIN?", 1200, false), @"\+CPIN:\s*([^\r\n]+)");
+            s.SimSlot = Val(at.Send("AT+GTSWITCHSIM?", 1200, false), @"\+GTSWITCHSIM:\s*(\d+)");
+            s.Operator = Val(at.Send("AT+COPS?", 1500, false), @"\+COPS:\s*\d+,\d+,""([^""]*)""");
+            int rssi;
+            s.SignalShort = ParseCsq(at.Send("AT+CSQ", 1200, false), out rssi);
+            s.Rssi = rssi;
+            string regShort;
+            s.Reg = ParseReg(at.Send("AT+CEREG?", 1200, false), out regShort);
+            s.RegShort = regShort;
+            s.UsbMode = Val(at.Send("AT+GTUSBMODE?", 1200, false), @"\+GTUSBMODE:\s*(\d+)");
+            s.Adb = Val(at.Send("AT+ADBEN?", 1200, false), @"\+ADBEN:\s*(\d+)");
+            string st, ip;
+            ParseGtr(at.Send("AT+GTRNDIS?", 1200, false), out st, out ip);
+            if (st == "—") s.Gtr = "—"; else s.Gtr = "GTRNDIS=" + st;
+            s.Ip = ip;
+            string act = at.Send("AT+CGACT?", 1200, false);
+            var cids = new List<string>();
+            foreach (Match m in Regex.Matches(act, @"\+CGACT:\s*(\d+),1")) cids.Add(m.Groups[1].Value);
+            s.Pdp = cids.Count > 0 ? ("CID " + string.Join(",", cids.ToArray()) + " 已激活") : "无激活 PDP";
+            s.CidIp = Val(at.Send("AT+CGPADDR", 1500, false), @"\+CGPADDR:\s*1,""([^""]+)""");
+            if (s.UsbMode.Length == 0) s.UsbMode = "—";
+            if (s.Adb.Length == 0) s.Adb = "—";
+            if (s.SimSlot.Length == 0) s.SimSlot = "—";
+            return s;
+        }
+
+        public static void UpdateStatus(AtLink at, DeviceSnapshot s)
+        {
+            int rssi;
+            s.SignalShort = ParseCsq(at.Send("AT+CSQ", 1200, false), out rssi);
+            s.Rssi = rssi;
+            string regShort;
+            string reg = ParseReg(at.Send("AT+CEREG?", 1200, false), out regShort);
+            if (reg != "—") { s.Reg = reg; s.RegShort = regShort; }
+            string st, ip;
+            ParseGtr(at.Send("AT+GTRNDIS?", 1200, false), out st, out ip);
+            if (st != "—") { s.Gtr = "GTRNDIS=" + st; s.Ip = ip; }
+            string um = Val(at.Send("AT+GTUSBMODE?", 1200, false), @"\+GTUSBMODE:\s*(\d+)");
+            if (um.Length > 0) s.UsbMode = um;
+            string adb = Val(at.Send("AT+ADBEN?", 1200, false), @"\+ADBEN:\s*(\d+)");
+            if (adb.Length > 0) s.Adb = adb;
+            string slot = Val(at.Send("AT+GTSWITCHSIM?", 1200, false), @"\+GTSWITCHSIM:\s*(\d+)");
+            if (slot.Length > 0) s.SimSlot = slot;
+        }
+    }
+
+    // ===================== network diagnostics (AT+GTCCINFO?) =====================
+    public static class DiagOps
+    {
+        private static int HexVal(string s, int def)
+        {
+            if (string.IsNullOrEmpty(s)) return def;
+            int v;
+            if (int.TryParse(s, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out v)) return v;
+            return def;
+        }
+
+        private static string HexDisp(string s)
+        {
+            int v = HexVal(s, -1);
+            return v >= 0 ? ("0x" + s + " (" + v + ")") : (s ?? "");
+        }
+
+        private static string OneLine(string s)
+        {
+            return (s ?? "").Replace("\r", " ").Replace("\n", " ").Trim();
+        }
+
+        private static string BandDisp(string code)
+        {
+            int b;
+            if (!int.TryParse(code, out b)) return code;
+            return (b >= 100 ? "B" + (b - 100) : "B" + b) + " (code " + code + ")";
+        }
+
+        private static string RsrpDisp(string idx)
+        {
+            int i;
+            if (!int.TryParse(idx, out i)) return idx;
+            if (i == 0) return "< -140 dBm or N/A (index 0)";
+            if (i > 97) return "index " + idx;
+            return (i - 140) + " dBm (index " + i + ")";
+        }
+
+        private static string RsrqDisp(string idx)
+        {
+            int i;
+            if (!int.TryParse(idx, out i)) return idx;
+            if (i == 255) return "N/A";
+            double v = -19.5 + 0.5 * i;
+            return v.ToString("0.0") + " dB (index " + i + ")";
+        }
+
+        private static string RssnrDisp(string v)
+        {
+            int i;
+            if (!int.TryParse(v, out i)) return v;
+            if (i == 255) return "N/A";
+            return (i * 0.5).ToString("0.0") + " dB (code " + i + ")";
+        }
+
+        private static string BwDisp(string v)
+        {
+            int i;
+            if (!int.TryParse(v, out i)) return v;
+            if (i <= 0) return "—";
+            return (i * 100) + " kHz (code " + i + ")";
+        }
+
+        private static string FormatServing(string row)
+        {
+            string[] f = row.Split(',');
+            if (f.Length < 14) return "原始: " + row;
+            var sb = new StringBuilder();
+            sb.AppendLine("RAT: " + RatName(f[1]) + " (" + f[1] + ")");
+            sb.AppendLine("MCC/MNC: " + f[2] + "/" + f[3]);
+            sb.AppendLine("TAC: " + HexDisp(f[4]));
+            sb.AppendLine("Cell ID: " + HexDisp(f[5]));
+            sb.AppendLine("EARFCN: " + HexDisp(f[6]));
+            sb.AppendLine("PCI: " + HexDisp(f[7]));
+            sb.AppendLine("Band: " + BandDisp(f[8]));
+            sb.AppendLine("Bandwidth: " + BwDisp(f[9]));
+            sb.AppendLine("RSSNR/SINR: " + RssnrDisp(f[10]));
+            sb.AppendLine("RXLEV: " + f[11]);
+            sb.AppendLine("RSRP: " + RsrpDisp(f[12]));
+            sb.AppendLine("RSRQ: " + RsrqDisp(f[13]));
+            return sb.ToString().TrimEnd();
+        }
+
+        private static string FormatNeighbor(string row)
+        {
+            string[] f = row.Split(',');
+            if (f.Length < 12) return "原始: " + row;
+            var sb = new StringBuilder();
+            sb.Append("EARFCN " + HexDisp(f[6]));
+            sb.Append("  |  PCI " + HexDisp(f[7]));
+            sb.Append("  |  BW " + BwDisp(f[8]));
+            sb.Append("  |  RXLEV " + f[9]);
+            sb.Append("  |  RSRP " + RsrpDisp(f[10]));
+            sb.Append("  |  RSRQ " + RsrqDisp(f[11]));
+            return sb.ToString();
+        }
+
+        private static string RatName(string r)
+        {
+            switch (r)
+            {
+                case "1": return "GSM";
+                case "2": return "WCDMA";
+                case "3": return "TDSCDMA";
+                case "4": return "LTE";
+                case "5": return "eMTC";
+                case "6": return "NB-IoT";
+                case "7": return "CDMA";
+                case "8": return "EVDO";
+                default: return "RAT " + r;
+            }
+        }
+
+        public static string ReadNet(AtLink at)
+        {
+            string gtc = at.Send("AT+GTCCINFO?", 2500, false);
+            string csq = at.Send("AT+CSQ", 1000, false);
+            string cops = at.Send("AT+COPS?", 1200, false);
+            string cereg = at.Send("AT+CEREG?", 1000, false);
+            string creg = at.Send("AT+CREG?", 1000, false);
+            string gtrat = at.Send("AT+GTRAT?", 1000, false);
+
+            var serving = new List<string>();
+            var neighbors = new List<string>();
+            var other = new List<string>();
+            string mode = "";
+            foreach (string raw in gtc.Replace("\r", "").Split('\n'))
+            {
+                string line = raw.Trim();
+                if (line.Length == 0) continue;
+                if (line.StartsWith("+GTCCINFO")) continue;
+                if (line.IndexOf("LTE service cell", StringComparison.OrdinalIgnoreCase) >= 0) { mode = "s"; continue; }
+                if (line.IndexOf("LTE neighbor cell", StringComparison.OrdinalIgnoreCase) >= 0) { mode = "n"; continue; }
+                if (line.IndexOf("service cell", StringComparison.OrdinalIgnoreCase) >= 0) { mode = "o"; continue; }
+                if (line.IndexOf("neighbor cell", StringComparison.OrdinalIgnoreCase) >= 0) { mode = "o"; continue; }
+                if (line == "OK" || line == "ERROR") continue;
+                if (Regex.IsMatch(line, "^[0-9A-Fa-f]+,"))
+                {
+                    if (mode == "s") serving.Add(line);
+                    else if (mode == "n") neighbors.Add(line);
+                    else other.Add(line);
+                }
+            }
+
+            var sb = new StringBuilder();
+            if (serving.Count == 0 && neighbors.Count == 0 && other.Count == 0)
+            {
+                sb.AppendLine("未获取到小区信息（AT+GTCCINFO? 无有效返回）");
+                sb.AppendLine("原始响应: " + OneLine(gtc));
+            }
+            else
+            {
+                if (serving.Count > 0)
+                {
+                    sb.AppendLine("=== LTE 服务小区 ===");
+                    sb.AppendLine(FormatServing(serving[0]));
+                    sb.AppendLine();
+                }
+                if (neighbors.Count > 0)
+                {
+                    sb.AppendLine("=== LTE 邻区 (" + neighbors.Count + ") ===");
+                    int i = 1;
+                    foreach (string n in neighbors) sb.AppendLine(i++ + ". " + FormatNeighbor(n));
+                    sb.AppendLine();
+                }
+                if (other.Count > 0)
+                {
+                    sb.AppendLine("=== 其它 RAT 小区 ===");
+                    foreach (string o in other) sb.AppendLine(o);
+                    sb.AppendLine();
+                }
+            }
+            sb.AppendLine("=== 信号 / 注册 / 运营商 ===");
+            sb.AppendLine("CSQ  : " + OneLine(csq));
+            int rssi;
+            sb.AppendLine("RSSI : " + DeviceOps.ParseCsq(csq, out rssi));
+            sb.AppendLine("COPS : " + OneLine(cops));
+            sb.AppendLine("CEREG: " + OneLine(cereg));
+            sb.AppendLine("CREG : " + OneLine(creg));
+            sb.AppendLine("GTRAT: " + OneLine(gtrat));
+            sb.AppendLine();
+            sb.AppendLine("=== 原始 AT+GTCCINFO? ===");
+            sb.AppendLine((gtc ?? "").Trim());
+            return sb.ToString();
+        }
+    }
+
+    // ===================== main form =====================
+    public class MainForm : Form
+    {
+        private readonly LogHub _log = new LogHub();
+        private readonly AtLink _at;
+        private readonly PersistData _data;
+        private readonly DeviceSnapshot _snap = new DeviceSnapshot();
+
+        private ComboBox _cmbPort;
+        private Button _btnConnect;
+        private Label _lblConn, _lblStatus, _lblModel;
+        private CheckBox _chkAutoStatus;
+        private ListBox _nav;
+        private Panel _content;
+        private Panel[] _pages;
+        private TextBox _logBox;
+        private ComboBox _cmbLogFilter;
+        private CheckBox _chkAutoScroll, _chkRedact;
+
+        private System.Windows.Forms.Timer _tIdle, _tCall, _tStatus, _tProbe, _tReconnect;
+        private bool _ringShown;
+        private string _clip = "";
+        private int _reconnectTries;
+        private bool _loadingUi;
+
+        // device page
+        private TextBox _txtDevice;
+        // connection page
+        private TextBox _txtApn, _txtNics;
+        private NumericUpDown _numCid;
+        private Label _lblNetState, _lblAdapter;
+        // voice page
+        private TextBox _txtNumber;
+        private CheckBox _chkAutoCall, _chkNotify;
+        private Label _lblCall;
+        // net diag page
+        private TextBox _txtNet;
+        // AT page
+        private TextBox _txtCmd, _txtShell, _txtCap;
+        private NumericUpDown _numTimeout;
+        private ComboBox _cmbFav, _cmbHist;
+        // SIM page
+        private TextBox _txtSim;
+        private Label _lblSimSlot;
+        private System.Windows.Forms.Timer _tSimPoll;
+        private int _simPollTries;
+        private int _simPollTarget;
+        // serial page
+        private TextBox _txtSerial;
+        // probe
+        private List<string> _probeList;
+        private int _probeIdx;
+        private readonly Dictionary<string, string> _cap = new Dictionary<string, string>();
+
+        private static readonly string[] ProbeCommands = new string[]
+        {
+            "ATI", "AT+CGMR", "AT+CGSN", "AT+CCID", "AT+CPIN?", "AT+CSQ", "AT+CREG?", "AT+CGREG?",
+            "AT+CEREG?", "AT+COPS?", "AT+GTRAT?", "AT+GTCCINFO?", "AT+GTCAINFO?", "AT+CGDCONT?",
+            "AT+CGACT?", "AT+CGPADDR", "AT+GTRNDIS?", "AT+CNMI?", "AT+CLIP?", "AT+COLP?",
+            "AT+CMGF?", "AT+CPMS?", "AT+QENG=\"servingcell\"", "AT+QCSQ", "AT+QCAINFO", "AT+CIREG?",
+            "AT+QIMS?", "AT+GTUSBMODE?", "AT+ADBEN?", "AT+CLCC",
+            "AT+GTSWITCHSIM?", "AT+GTDUALSIM?", "AT$QCSIMSTAT?", "AT$QCSIMAPP?"
+        };
+
+        public MainForm()
+        {
+            _at = new AtLink(_log);
+            _data = Store.Load();
+            Text = "VoGT+ Toolbox";
+            ClientSize = new Size(1100, 670);
+            MinimumSize = new Size(1000, 620);
+            StartPosition = FormStartPosition.CenterScreen;
+            Font = new Font("Microsoft YaHei UI", 9F);
+            try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { try { Icon = SystemIcons.Application; } catch { } }
+
+            _log.Added += OnLogAdded;
+            _at.RingDetected += OnRingDetected;
+            _at.ClipDetected += OnClipDetected;
+            _at.CallEnded += OnCallEnded;
+
+            BuildUi();
+
+            Load += delegate
+            {
+                _chkAutoStatus.Checked = _data.Settings.AutoStatus;
+                _chkNotify.Checked = _data.Settings.Notify;
+                _txtApn.Text = _data.Settings.Apn;
+                _numCid.Value = Math.Max(1, Math.Min(10, _data.Settings.Cid));
+                _txtNumber.Text = _data.Settings.Number;
+                RefreshPorts();
+                RefreshFavCombo();
+                RefreshHistoryCombo();
+                RefreshNics();
+                RefreshSerialList();
+                if (_data.Settings.LastPort.Length > 0 && _cmbPort.Items.Contains(_data.Settings.LastPort)) _cmbPort.Text = _data.Settings.LastPort;
+                _nav.SelectedIndex = 0;
+            };
+            FormClosing += delegate
+            {
+                try { SaveSettings(); } catch { }
+                try { _at.Close(); } catch { }
+            };
+        }
+
+        private void SaveSettings()
+        {
+            _data.Settings.LastPort = _cmbPort.Text;
+            _data.Settings.Apn = (_txtApn.Text ?? "").Trim();
+            _data.Settings.Cid = (int)_numCid.Value;
+            _data.Settings.Number = (_txtNumber.Text ?? "").Trim();
+            _data.Settings.AutoStatus = _chkAutoStatus.Checked;
+            _data.Settings.Notify = _chkNotify.Checked;
+            Store.Save(_data);
+        }
+
+        // ============================================================
+        private void BuildUi()
+        {
+            var top = new Panel { Location = new Point(0, 0), Size = new Size(ClientSize.Width, 70), Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right };
+            Controls.Add(top);
+
+            top.Controls.Add(new Label { Text = "AT 串口:", AutoSize = true, Location = new Point(10, 12) });
+            _cmbPort = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Location = new Point(70, 9), Size = new Size(120, 24) };
+            top.Controls.Add(_cmbPort);
+            var bRefreshPort = new Button { Text = "刷新", Location = new Point(196, 8), Size = new Size(56, 26) };
+            top.Controls.Add(bRefreshPort);
+            _btnConnect = new Button { Text = "连接", Location = new Point(256, 8), Size = new Size(76, 26) };
+            top.Controls.Add(_btnConnect);
+            _lblConn = new Label { Text = "未连接", ForeColor = Color.Firebrick, AutoSize = true, Location = new Point(342, 13) };
+            top.Controls.Add(_lblConn);
+            _lblModel = new Label { Text = "型号: —", AutoSize = true, Location = new Point(470, 13), Font = new Font("Microsoft YaHei UI", 9F, FontStyle.Bold) };
+            top.Controls.Add(_lblModel);
+            var logo = new PictureBox { Location = new Point(1060, 6), Size = new Size(30, 30), SizeMode = PictureBoxSizeMode.Zoom, Anchor = AnchorStyles.Top | AnchorStyles.Right };
+            try
+            {
+                using (var rs = System.Reflection.Assembly.GetExecutingAssembly().GetManifestResourceStream("VoGTPlus.logo.png"))
+                {
+                    if (rs != null) logo.Image = Image.FromStream(rs);
+                }
+            }
+            catch { }
+            top.Controls.Add(logo);
+
+            _lblStatus = new Label { Text = "未连接", AutoSize = true, Location = new Point(10, 40), ForeColor = Color.DimGray };
+            top.Controls.Add(_lblStatus);
+            _chkAutoStatus = new CheckBox { Text = "自动刷新(20s)", AutoSize = true, Location = new Point(860, 38), Checked = true };
+            top.Controls.Add(_chkAutoStatus);
+            var bStatus = new Button { Text = "刷新状态", Location = new Point(980, 35), Size = new Size(90, 26) };
+            top.Controls.Add(bStatus);
+
+            _nav = new ListBox { Location = new Point(0, 70), Size = new Size(150, ClientSize.Height - 70 - 150), Anchor = AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left, BorderStyle = BorderStyle.FixedSingle, Font = new Font("Microsoft YaHei UI", 10F), ItemHeight = 34 };
+            _nav.Items.AddRange(new object[] { "设备", "SIM", "连接", "语音", "网络诊断", "AT 指令", "串口" });
+            Controls.Add(_nav);
+
+            _content = new Panel { Location = new Point(150, 70), Size = new Size(ClientSize.Width - 150, ClientSize.Height - 70 - 150), Anchor = AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right, BackColor = SystemColors.Control, Padding = new Padding(0), AutoScroll = false };
+            Controls.Add(_content);
+
+            _pages = new Panel[]
+            {
+                BuildDevicePage(), BuildSimPage(), BuildConnPage(), BuildVoicePage(), BuildNetDiagPage(), BuildAtPage(), BuildSerialPage()
+            };
+            foreach (var p in _pages) { p.Dock = DockStyle.Fill; p.Visible = false; _content.Controls.Add(p); }
+            _pages[0].Visible = true;
+
+            // bottom log
+            var bottom = new Panel { Location = new Point(0, ClientSize.Height - 150), Size = new Size(ClientSize.Width, 150), Anchor = AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right };
+            Controls.Add(bottom);
+            _cmbLogFilter = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Location = new Point(8, 3), Size = new Size(110, 24) };
+            _cmbLogFilter.Items.AddRange(new object[] { "全部", "AT", "设备", "网络", "语音", "系统" });
+            _cmbLogFilter.SelectedIndex = 0;
+            bottom.Controls.Add(_cmbLogFilter);
+            _chkAutoScroll = new CheckBox { Text = "自动滚动", AutoSize = true, Location = new Point(126, 5), Checked = true };
+            bottom.Controls.Add(_chkAutoScroll);
+            _chkRedact = new CheckBox { Text = "导出时脱敏", AutoSize = true, Location = new Point(232, 5), Checked = true };
+            bottom.Controls.Add(_chkRedact);
+            var bClear = new Button { Text = "清空", Location = new Point(356, 2), Size = new Size(56, 24) };
+            bottom.Controls.Add(bClear);
+            var bExport = new Button { Text = "导出", Location = new Point(418, 2), Size = new Size(56, 24) };
+            bottom.Controls.Add(bExport);
+            var bDir = new Button { Text = "数据目录", Location = new Point(480, 2), Size = new Size(72, 24) };
+            bottom.Controls.Add(bDir);
+            _logBox = new TextBox
+            {
+                Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical,
+                Location = new Point(0, 28), Size = new Size(ClientSize.Width, 122),
+                Anchor = AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right,
+                Font = new Font("Consolas", 9F), BackColor = Color.FromArgb(24, 24, 24), ForeColor = Color.FromArgb(225, 225, 225)
+            };
+            bottom.Controls.Add(_logBox);
+
+            bRefreshPort.Click += delegate { RefreshPorts(); _log.Add(LogSource.System, "已刷新串口列表"); };
+            _btnConnect.Click += delegate
+            {
+                if (_at.IsOpen) { _at.Close(); SetDisconnectedUi(); _log.Add(LogSource.Device, "已断开"); }
+                else { TryOpenSelected(); }
+            };
+            bStatus.Click += delegate { if (_at.IsOpen && !_at.Busy) { DeviceOps.UpdateStatus(_at, _snap); RenderSnapshot(); } };
+            _nav.SelectedIndexChanged += delegate
+            {
+                int i = _nav.SelectedIndex;
+                if (i < 0 || _pages == null) return;
+                for (int k = 0; k < _pages.Length; k++) _pages[k].Visible = (k == i);
+                if (i == 1 && _at.IsOpen && !_at.Busy) RefreshSimInfo();
+            };
+            _cmbLogFilter.SelectedIndexChanged += delegate { RebuildLogView(); };
+            bClear.Click += delegate { _logBox.Clear(); };
+            bDir.Click += delegate { try { Directory.CreateDirectory(Store.Dir); Process.Start(Store.Dir); } catch (Exception ex) { _log.Add(LogSource.System, "打开数据目录失败: " + ex.Message); } };
+            bExport.Click += delegate
+            {
+                using (var dlg = new SaveFileDialog { Filter = "日志 (*.txt)|*.txt|所有文件 (*.*)|*.*", FileName = "VoGT_Toolbox_" + DateTime.Now.ToString("yyyyMMdd_HHmmss") + ".txt" })
+                {
+                    if (dlg.ShowDialog(this) != DialogResult.OK) return;
+                    try
+                    {
+                        var sb = new StringBuilder();
+                        foreach (var e in _log.Snapshot())
+                        {
+                            string line = "[" + e.Time.ToString("yyyy-MM-dd HH:mm:ss") + "][" + SrcShort(e.Source) + "] " + e.Text;
+                            sb.AppendLine(_chkRedact.Checked ? Redact(line) : line);
+                        }
+                        File.WriteAllText(dlg.FileName, sb.ToString(), Encoding.UTF8);
+                        _log.Add(LogSource.System, "日志已导出: " + dlg.FileName);
+                    }
+                    catch (Exception ex) { _log.Add(LogSource.System, "导出失败: " + ex.Message); }
+                }
+            };
+
+            _tIdle = new System.Windows.Forms.Timer { Interval = 250 };
+            _tIdle.Tick += delegate { if (!_at.Busy) _at.PollIdle(); };
+            _tIdle.Start();
+
+            _tCall = new System.Windows.Forms.Timer { Interval = 2000 };
+            _tCall.Tick += delegate
+            {
+                if (_chkAutoCall != null && _chkAutoCall.Checked && _at.IsOpen && !_at.Busy) UpdateCallState();
+            };
+            _tCall.Start();
+
+            _tStatus = new System.Windows.Forms.Timer { Interval = 20000 };
+            _tStatus.Tick += delegate
+            {
+                if (_chkAutoStatus != null && _chkAutoStatus.Checked && _at.IsOpen && !_at.Busy)
+                {
+                    DeviceOps.UpdateStatus(_at, _snap);
+                    RenderSnapshot();
+                }
+            };
+            _tStatus.Start();
+        }
+
+        // ============================================================
+        private Panel BuildDevicePage()
+        {
+            var p = new Panel();
+            var g = new GroupBox { Text = "设备信息", Location = new Point(10, 10), Size = new Size(930, 260), Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right };
+            _txtDevice = new TextBox { Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical, Location = new Point(8, 22), Size = new Size(914, 230), Font = new Font("Consolas", 9F), Anchor = AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right };
+            g.Controls.Add(_txtDevice);
+            p.Controls.Add(g);
+
+            var g2 = new GroupBox { Text = "操作", Location = new Point(10, 278), Size = new Size(930, 164), Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right };
+            p.Controls.Add(g2);
+
+            var bRefresh = new Button { Text = "刷新信息", Location = new Point(14, 24), Size = new Size(110, 28) };
+            var bAdbOn = new Button { Text = "打开 ADB", Location = new Point(132, 24), Size = new Size(110, 28) };
+            var bAdbOff = new Button { Text = "关闭 ADB", Location = new Point(250, 24), Size = new Size(110, 28) };
+            var bUsb31 = new Button { Text = "USB ECM 模式 (31)", Location = new Point(368, 24), Size = new Size(140, 28) };
+            var bUsb30 = new Button { Text = "USB 私有模式 (30)", Location = new Point(516, 24), Size = new Size(140, 28) };
+            var bReboot = new Button { Text = "重启模块 (CFUN=1,1)", Location = new Point(14, 60), Size = new Size(160, 28) };
+            var bSound = new Button { Text = "启用声卡 (UAC2)", Location = new Point(182, 60), Size = new Size(140, 28) };
+            var bSerialRef = new Button { Text = "刷新串口", Location = new Point(330, 60), Size = new Size(100, 28) };
+            var bDriver = new Button { Text = "安装驱动 (AT/ADB/网卡)", Location = new Point(440, 60), Size = new Size(180, 28) };
+            g2.Controls.Add(bDriver);
+            g2.Controls.Add(bRefresh);
+            g2.Controls.Add(bAdbOn);
+            g2.Controls.Add(bAdbOff);
+            g2.Controls.Add(bUsb31);
+            g2.Controls.Add(bUsb30);
+            g2.Controls.Add(bReboot);
+            g2.Controls.Add(bSound);
+            g2.Controls.Add(bSerialRef);
+            g2.Controls.Add(new Label { Text = "切换 ADB / USB 模式 / 重启 / 启用声卡 会重新枚举 USB，工具会自动重连（最长约 75 秒）。", AutoSize = true, Location = new Point(14, 98), ForeColor = Color.Gray });
+            g2.Controls.Add(new Label { Text = "USB 模式 31 = 标准 ECM（保留 AT 口，可上网）；30 = 大疆私有组合（无标准网卡）。", AutoSize = true, Location = new Point(14, 120), ForeColor = Color.Gray });
+
+            bRefresh.Click += delegate { RefreshDeviceInfo(); };
+            bAdbOn.Click += delegate
+            {
+                if (!Confirm("打开 ADB？模块会重新枚举 USB，完成后自动重连。")) return;
+                _at.Send("AT+ADBEN=1", 1500, true);
+                ReconnectAfterReenum(1500);
+            };
+            bAdbOff.Click += delegate
+            {
+                if (!Confirm("关闭 ADB？模块会重新枚举 USB，完成后自动重连。")) return;
+                _at.Send("AT+ADBEN=0", 1500, true);
+                ReconnectAfterReenum(1500);
+            };
+            bUsb31.Click += delegate
+            {
+                if (!Confirm("切换到 ECM 模式 (31)？模块会软重启并重新枚举 USB，完成后自动重连。")) return;
+                _at.Send("AT+GTUSBMODE=31", 2000, true);
+                ReconnectAfterReenum(3000);
+            };
+            bUsb30.Click += delegate
+            {
+                if (!Confirm("切换到大疆私有模式 (30)？切换后没有标准 ECM 网卡，模块会软重启。")) return;
+                _at.Send("AT+GTUSBMODE=30", 2000, true);
+                ReconnectAfterReenum(3000);
+            };
+            bReboot.Click += delegate
+            {
+                if (!Confirm("重启模块（AT+CFUN=1,1）？AT/ADB 会断开约 30~60 秒，之后自动重连。")) return;
+                _at.Send("AT+CFUN=1,1", 2000, true);
+                ReconnectAfterReenum(5000);
+            };
+            bSound.Click += delegate
+            {
+                if (!Confirm("执行 /etc/init.d/bw_soundcard（UAC2 声卡）？可能重新枚举 USB。")) return;
+                _at.Send("AT+SYSCMD=/etc/init.d/bw_soundcard", 3000, true);
+                ReconnectAfterReenum(2500);
+            };
+            bSerialRef.Click += delegate { RefreshPorts(); RefreshSerialList(); _log.Add(LogSource.Device, "已刷新串口列表"); };
+            bDriver.Click += delegate
+            {
+                string exe = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "VoGT+ Driver Installer.exe");
+                if (!File.Exists(exe)) { _log.Add(LogSource.System, "未找到驱动安装程序: " + exe); return; }
+                if (!Confirm("运行“VoGT+ Driver Installer”？\n会弹出 UAC 管理员确认，安装 AT 串口 / ADB / NDIS 驱动。")) return;
+                try
+                {
+                    var psi = new ProcessStartInfo(exe) { UseShellExecute = true, Verb = "runas" };
+                    Process.Start(psi);
+                }
+                catch (Exception ex) { _log.Add(LogSource.System, "启动驱动安装程序失败: " + ex.Message); }
+            };
+            return p;
+        }
+
+        // ============================================================
+        // ============================================================
+        //  SIM slot switch (0 = physical SIM, 1 = built-in SIM)
+        // ============================================================
+        private Panel BuildSimPage()
+        {
+            var p = new Panel();
+            var g = new GroupBox { Text = "SIM 卡槽切换", Location = new Point(10, 10), Size = new Size(930, 160), Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right };
+            p.Controls.Add(g);
+            var bPhy = new Button { Text = "切到物理 SIM (0)", Location = new Point(14, 28), Size = new Size(160, 30) };
+            var bEmb = new Button { Text = "切到内置 SIM (1)", Location = new Point(184, 28), Size = new Size(160, 30) };
+            var bRef = new Button { Text = "刷新 SIM 信息", Location = new Point(354, 28), Size = new Size(130, 30) };
+            g.Controls.Add(bPhy);
+            g.Controls.Add(bEmb);
+            g.Controls.Add(bRef);
+            _lblSimSlot = new Label { Text = "当前槽位：—", AutoSize = true, Location = new Point(14, 74), Font = new Font("Microsoft YaHei UI", 10F, FontStyle.Bold) };
+            g.Controls.Add(_lblSimSlot);
+            g.Controls.Add(new Label { Text = "映射：0 = 物理 SIM（自己插的实体卡）；1 = 内置 SIM（模块自带）。切换后模组会重新搜网/注册，短暂断网。", AutoSize = true, Location = new Point(14, 104), ForeColor = Color.Gray });
+            g.Controls.Add(new Label { Text = "物理卡切回后若显示 SIM ERROR：确认卡已插好，可稍等、拔插模块（断电重插）后再切一次；内置卡一般几秒就绪。", AutoSize = true, Location = new Point(14, 126), ForeColor = Color.Gray });
+
+            var g2 = new GroupBox { Text = "SIM 信息", Location = new Point(10, 178), Size = new Size(930, 262), Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right | AnchorStyles.Bottom };
+            p.Controls.Add(g2);
+            _txtSim = new TextBox { Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical, Location = new Point(8, 22), Size = new Size(910, 230), Font = new Font("Consolas", 9F), Anchor = AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right };
+            g2.Controls.Add(_txtSim);
+
+            bPhy.Click += delegate { SwitchSim(0); };
+            bEmb.Click += delegate { SwitchSim(1); };
+            bRef.Click += delegate { RefreshSimInfo(); };
+            return p;
+        }
+
+        private static string Flat(string s)
+        {
+            return (s ?? "").Replace("\r", " ").Replace("\n", " ").Trim();
+        }
+
+        private void RefreshSimInfo()
+        {
+            if (!_at.IsOpen) { _txtSim.Text = "未连接"; _lblSimSlot.Text = "当前槽位：—"; return; }
+            string sw = _at.Send("AT+GTSWITCHSIM?", 1000, false);
+            string ds = _at.Send("AT+GTDUALSIM?", 1000, false);
+            string dsall = _at.Send("AT+GTDUALSIM", 1000, false);
+            string app = _at.Send("AT$QCSIMAPP?", 1000, false);
+            string stat = _at.Send("AT$QCSIMSTAT?", 1000, false);
+            string pin = _at.Send("AT+CPIN?", 1000, false);
+            string ccid = _at.Send("AT+CCID", 1000, false);
+            string cops = _at.Send("AT+COPS?", 1200, false);
+            string cereg = _at.Send("AT+CEREG?", 1000, false);
+            string slot = DeviceOps.Val(sw, @"\+GTSWITCHSIM:\s*(\d+)");
+            if (slot.Length > 0)
+            {
+                _snap.SimSlot = slot;
+                RenderSnapshot();
+            }
+            _lblSimSlot.Text = "当前槽位：" + (slot.Length > 0 ? slot + "（" + DeviceSnapshot.SimSlotName(slot) + "）" : "—");
+            var sb = new StringBuilder();
+            sb.AppendLine("== 槽位 ==");
+            sb.AppendLine("AT+GTSWITCHSIM? : " + Flat(sw));
+            sb.AppendLine("AT+GTDUALSIM?   : " + Flat(ds));
+            sb.AppendLine("AT+GTDUALSIM    : " + Flat(dsall));
+            sb.AppendLine("AT$QCSIMAPP?    : " + Flat(app));
+            sb.AppendLine("AT$QCSIMSTAT?   : " + Flat(stat));
+            sb.AppendLine();
+            sb.AppendLine("== SIM 状态 ==");
+            sb.AppendLine("AT+CPIN?        : " + Flat(pin));
+            sb.AppendLine("AT+CCID         : " + Flat(ccid));
+            sb.AppendLine("AT+COPS?        : " + Flat(cops));
+            sb.AppendLine("AT+CEREG?       : " + Flat(cereg));
+            sb.AppendLine();
+            sb.AppendLine("说明：0 = 物理 SIM（自插实体卡）；1 = 内置 SIM（模块自带）。");
+            sb.AppendLine("      AT+GTDUALSIM? 格式：<sim_app>,<sub_app>,<sys_mode>；SUB1=物理卡，SUB2=内置卡。");
+            _txtSim.Text = sb.ToString();
+        }
+
+        private void SwitchSim(int slot)
+        {
+            if (!_at.IsOpen) { _log.Add(LogSource.System, "串口未连接"); return; }
+            string name = slot == 0 ? "物理 SIM" : "内置 SIM";
+            if (!Confirm("切换到 " + name + "（AT+GTSWITCHSIM=" + slot + "）？\n模块会重新搜网/注册，短暂断网。")) return;
+            _log.Add(LogSource.Device, "== 切换 SIM 卡槽到 " + name + "（槽 " + slot + "） ==");
+            _at.Send("AT+GTSWITCHSIM=" + slot, 1500, true);
+            _lblSimSlot.Text = "当前槽位：正在切换到 " + name + "…";
+            StartSimPoll(slot);
+        }
+
+        private void StartSimPoll(int slot)
+        {
+            _simPollTarget = slot;
+            _simPollTries = 0;
+            if (_tSimPoll == null)
+            {
+                _tSimPoll = new System.Windows.Forms.Timer { Interval = 2000 };
+                _tSimPoll.Tick += delegate { SimPollTick(); };
+            }
+            _tSimPoll.Start();
+        }
+
+        private void SimPollTick()
+        {
+            if (!_at.IsOpen || _at.Busy) return;
+            _simPollTries++;
+            string r = _at.Send("AT+CPIN?", 800, false);
+            bool ready = r.IndexOf("READY", StringComparison.Ordinal) >= 0;
+            if (ready || _simPollTries >= 15)
+            {
+                if (_tSimPoll != null) _tSimPoll.Stop();
+                _log.Add(LogSource.Device, ready ? ("SIM 已就绪（槽 " + _simPollTarget + "）") : ("SIM 尚未就绪（槽 " + _simPollTarget + "）；可稍后刷新，或检查实体卡/拔插模块"));
+                RefreshSimInfo();
+                RefreshDeviceInfo();
+            }
+        }
+
+        private Panel BuildConnPage()
+        {
+            var p = new Panel();
+            var g = new GroupBox { Text = "APN / PDP / 数据拨号（ECM 模式）", Location = new Point(10, 10), Size = new Size(930, 165), Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right };
+            p.Controls.Add(g);
+
+            g.Controls.Add(new Label { Text = "APN:", AutoSize = true, Location = new Point(14, 32) });
+            _txtApn = new TextBox { Text = "cmnet", Location = new Point(54, 29), Size = new Size(160, 24) };
+            g.Controls.Add(_txtApn);
+            g.Controls.Add(new Label { Text = "CID:", AutoSize = true, Location = new Point(228, 32) });
+            _numCid = new NumericUpDown { Minimum = 1, Maximum = 10, Value = 1, Location = new Point(262, 29), Size = new Size(50, 24) };
+            g.Controls.Add(_numCid);
+
+            var bApn = new Button { Text = "设置APN (CGDCONT)", Location = new Point(326, 27), Size = new Size(150, 28) };
+            var bAct = new Button { Text = "激活PDP (CGACT=1)", Location = new Point(484, 27), Size = new Size(140, 28) };
+            var bDeact = new Button { Text = "去激活PDP (CGACT=0)", Location = new Point(632, 27), Size = new Size(150, 28) };
+            g.Controls.Add(bApn);
+            g.Controls.Add(bAct);
+            g.Controls.Add(bDeact);
+
+            var bStart = new Button { Text = "启动上网 (GTRNDIS=1)", Location = new Point(14, 64), Size = new Size(160, 28) };
+            var bStop = new Button { Text = "断开上网 (GTRNDIS=0)", Location = new Point(182, 64), Size = new Size(160, 28) };
+            var bStatus = new Button { Text = "查询状态", Location = new Point(350, 64), Size = new Size(100, 28) };
+            var bNic = new Button { Text = "刷新网卡", Location = new Point(458, 64), Size = new Size(100, 28) };
+            var bNetConn = new Button { Text = "打开网络连接", Location = new Point(566, 64), Size = new Size(120, 28) };
+            var bRenew = new Button { Text = "刷新IP", Location = new Point(694, 64), Size = new Size(90, 28) };
+            var bPing = new Button { Text = "测试连通性", Location = new Point(792, 64), Size = new Size(110, 28) };
+            g.Controls.Add(bStart);
+            g.Controls.Add(bStop);
+            g.Controls.Add(bStatus);
+            g.Controls.Add(bNic);
+            g.Controls.Add(bNetConn);
+            g.Controls.Add(bRenew);
+            g.Controls.Add(bPing);
+
+            _lblNetState = new Label { Text = "数据状态：—", AutoSize = true, Location = new Point(14, 104) };
+            _lblAdapter = new Label { Text = "网卡：—", AutoSize = true, Location = new Point(14, 128) };
+            g.Controls.Add(_lblNetState);
+            g.Controls.Add(_lblAdapter);
+
+            var nic = new GroupBox { Text = "Windows 网卡（查找 Baiwang / NDIS / ECM 适配器）", Location = new Point(10, 183), Size = new Size(930, 190), Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right | AnchorStyles.Bottom };
+            p.Controls.Add(nic);
+            _txtNics = new TextBox { Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical, Location = new Point(8, 22), Size = new Size(910, 158), Font = new Font("Consolas", 9F), Anchor = AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right };
+            nic.Controls.Add(_txtNics);
+            p.Controls.Add(new Label { Text = "ECM 拨号流程：CGDCONT=1,\"IP\",\"<APN>\" → CGACT=1,1 → GTRNDIS=0,1 → GTRNDIS=1,1 → Windows 网卡 DHCP 获取 IP（169.254.* 时点“刷新IP”）。", AutoSize = true, Location = new Point(14, 380), ForeColor = Color.Gray });
+
+            bApn.Click += delegate { _at.Send("AT+CGDCONT=" + ((int)_numCid.Value) + ",\"IP\",\"" + ((_txtApn.Text ?? "").Trim()) + "\"", 1500, true); };
+            bAct.Click += delegate { _at.Send("AT+CGACT=1," + ((int)_numCid.Value), 2500, true); };
+            bDeact.Click += delegate { _at.Send("AT+CGACT=0," + ((int)_numCid.Value), 2000, true); };
+            bStart.Click += delegate { StartData(); };
+            bStop.Click += delegate { StopData(); };
+            bStatus.Click += delegate { NetStatus(); };
+            bNic.Click += delegate { RefreshNics(); };
+            bNetConn.Click += delegate { try { Process.Start("ncpa.cpl"); } catch (Exception ex) { _log.Add(LogSource.Net, "打开网络连接失败: " + ex.Message); } };
+            bRenew.Click += delegate { RunProcess("ipconfig", "/renew", true); RunLater(4000, delegate { RefreshNics(); }); };
+            bPing.Click += delegate
+            {
+                Task.Run(delegate
+                {
+                    try
+                    {
+                        using (var png = new Ping())
+                        {
+                            var r = png.Send("223.5.5.5", 2500);
+                            _log.Add(LogSource.Net, "Ping 223.5.5.5: " + r.Status + " " + r.RoundtripTime + " ms");
+                        }
+                    }
+                    catch (Exception ex) { _log.Add(LogSource.Net, "Ping 失败: " + ex.Message); }
+                });
+            };
+            return p;
+        }
+
+        // ============================================================
+        private Panel BuildVoicePage()
+        {
+            var p = new Panel();
+            var g = new GroupBox { Text = "语音通话", Location = new Point(10, 10), Size = new Size(930, 170), Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right };
+            p.Controls.Add(g);
+
+            g.Controls.Add(new Label { Text = "号码:", AutoSize = true, Location = new Point(14, 32) });
+            _txtNumber = new TextBox { Text = "10086", Location = new Point(58, 29), Size = new Size(170, 24) };
+            g.Controls.Add(_txtNumber);
+            var bDial = new Button { Text = "拨打 (ATD号码;)", Location = new Point(240, 27), Size = new Size(140, 28) };
+            var bHang = new Button { Text = "挂断 (ATH)", Location = new Point(390, 27), Size = new Size(100, 28) };
+            var bAns = new Button { Text = "接听 (ATA)", Location = new Point(500, 27), Size = new Size(100, 28) };
+            var bClcc = new Button { Text = "查询状态", Location = new Point(610, 27), Size = new Size(90, 28) };
+            g.Controls.Add(bDial);
+            g.Controls.Add(bHang);
+            g.Controls.Add(bAns);
+            g.Controls.Add(bClcc);
+
+            _lblCall = new Label { Text = "通话状态：空闲", AutoSize = true, Location = new Point(14, 74), Font = new Font("Microsoft YaHei UI", 10F, FontStyle.Bold) };
+            g.Controls.Add(_lblCall);
+            _chkAutoCall = new CheckBox { Text = "自动刷新通话状态(2s)", AutoSize = true, Location = new Point(360, 72) };
+            _chkNotify = new CheckBox { Text = "来电提醒（振铃时弹窗）", AutoSize = true, Location = new Point(580, 72), Checked = true };
+            g.Controls.Add(_chkAutoCall);
+            g.Controls.Add(_chkNotify);
+            g.Controls.Add(new Label { Text = "拨号自动补英文分号（ATD10086;），挂断 ATH，接听 ATA。来电：是=接听，否=挂断，取消=忽略。", AutoSize = true, Location = new Point(14, 110), ForeColor = Color.Gray });
+
+            bDial.Click += delegate
+            {
+                string num = (_txtNumber.Text ?? "").Trim();
+                if (num.Length == 0) { _log.Add(LogSource.Voice, "请输入号码"); return; }
+                _at.Send("ATD" + num + ";", 2500, true);
+                RunLater(1500, delegate { UpdateCallState(); });
+            };
+            bHang.Click += delegate { _at.Send("ATH", 1500, true); RunLater(800, delegate { UpdateCallState(); }); };
+            bAns.Click += delegate { _at.Send("ATA", 1500, true); RunLater(800, delegate { UpdateCallState(); }); };
+            bClcc.Click += delegate { UpdateCallState(); };
+            return p;
+        }
+
+        // ============================================================
+        private Panel BuildNetDiagPage()
+        {
+            var p = new Panel();
+            var b = new Button { Text = "刷新诊断", Location = new Point(10, 10), Size = new Size(110, 28) };
+            p.Controls.Add(b);
+            p.Controls.Add(new Label { Text = "数据源：AT+GTCCINFO?（LTE 服务/邻区）+ AT+CSQ + AT+COPS? + AT+CEREG?/CREG? + AT+GTRAT?（MCC/MNC、TAC/CellID/EARFCN 按 16 进制解析）", AutoSize = true, Location = new Point(130, 16), ForeColor = Color.Gray });
+            _txtNet = new TextBox { Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical, Location = new Point(10, 46), Size = new Size(930, 396), Font = new Font("Consolas", 9.5F), Anchor = AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right };
+            p.Controls.Add(_txtNet);
+            b.Click += delegate { RefreshNetDiag(); };
+            return p;
+        }
+
+        // ============================================================
+        private Panel BuildAtPage()
+        {
+            var p = new Panel();
+            p.Controls.Add(new Label { Text = "AT 命令:", AutoSize = true, Location = new Point(10, 18) });
+            _txtCmd = new TextBox { Text = "ATI", Location = new Point(78, 15), Size = new Size(420, 24) };
+            p.Controls.Add(_txtCmd);
+            p.Controls.Add(new Label { Text = "超时(ms):", AutoSize = true, Location = new Point(510, 18) });
+            _numTimeout = new NumericUpDown { Minimum = 200, Maximum = 20000, Value = 1500, Increment = 100, Location = new Point(588, 15), Size = new Size(70, 24) };
+            p.Controls.Add(_numTimeout);
+            var bSend = new Button { Text = "发送", Location = new Point(668, 13), Size = new Size(80, 28) };
+            p.Controls.Add(bSend);
+
+            string[] quick1 = { "ATI", "AT+CGMR", "AT+CGSN", "AT+CPIN?", "AT+CSQ", "AT+CEREG?", "AT+COPS?", "AT+GTCCINFO?" };
+            string[] quick2 = { "AT+GTUSBMODE?", "AT+ADBEN?", "AT+GTRNDIS?", "AT+CGACT?", "AT+CGPADDR", "AT+GTDUALSIM?", "AT+GTSWITCHSIM?", "AT+CLCC" };
+            int x = 10;
+            foreach (string q in quick1)
+            {
+                var qb = new Button { Text = q, Location = new Point(x, 50), Size = new Size(104, 28) };
+                string cmd = q;
+                qb.Click += delegate { SendAtCommand(cmd); };
+                p.Controls.Add(qb);
+                x += 108;
+            }
+            x = 10;
+            foreach (string q in quick2)
+            {
+                var qb = new Button { Text = q, Location = new Point(x, 84), Size = new Size(104, 28) };
+                string cmd = q;
+                qb.Click += delegate { SendAtCommand(cmd); };
+                p.Controls.Add(qb);
+                x += 108;
+            }
+
+            p.Controls.Add(new Label { Text = "收藏:", AutoSize = true, Location = new Point(10, 130) });
+            _cmbFav = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Location = new Point(56, 127), Size = new Size(250, 24) };
+            p.Controls.Add(_cmbFav);
+            var bFavAdd = new Button { Text = "收藏当前", Location = new Point(314, 125), Size = new Size(80, 28) };
+            var bFavDel = new Button { Text = "删除", Location = new Point(402, 125), Size = new Size(60, 28) };
+            p.Controls.Add(bFavAdd);
+            p.Controls.Add(bFavDel);
+            p.Controls.Add(new Label { Text = "历史:", AutoSize = true, Location = new Point(478, 130) });
+            _cmbHist = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Location = new Point(524, 127), Size = new Size(240, 24) };
+            p.Controls.Add(_cmbHist);
+            var bHistClear = new Button { Text = "清空历史", Location = new Point(772, 125), Size = new Size(80, 28) };
+            p.Controls.Add(bHistClear);
+
+            p.Controls.Add(new Label { Text = "模块 shell (AT+SYSCMD=):", AutoSize = true, Location = new Point(10, 170) });
+            _txtShell = new TextBox { Text = "cat /sys/class/android_usb/android0/functions", Location = new Point(176, 167), Size = new Size(520, 24) };
+            p.Controls.Add(_txtShell);
+            var bShell = new Button { Text = "执行", Location = new Point(704, 165), Size = new Size(80, 28) };
+            p.Controls.Add(bShell);
+
+            var bProbe = new Button { Text = "探测指令支持", Location = new Point(10, 204), Size = new Size(130, 28) };
+            p.Controls.Add(bProbe);
+            p.Controls.Add(new Label { Text = "逐条发送安全查询指令，结果写入下方（当前会话）", AutoSize = true, Location = new Point(150, 210), ForeColor = Color.Gray });
+            _txtCap = new TextBox { Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical, Location = new Point(10, 240), Size = new Size(930, 204), Font = new Font("Consolas", 9F), Anchor = AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right };
+            p.Controls.Add(_txtCap);
+
+            bSend.Click += delegate { SendAtCommand((_txtCmd.Text ?? "").Trim()); };
+            _cmbFav.SelectedIndexChanged += delegate
+            {
+                if (_cmbFav.SelectedIndex >= 0) _txtCmd.Text = (string)_cmbFav.Items[_cmbFav.SelectedIndex];
+            };
+            _cmbHist.SelectedIndexChanged += delegate
+            {
+                if (_cmbHist.SelectedIndex >= 0) _txtCmd.Text = (string)_cmbHist.Items[_cmbHist.SelectedIndex];
+            };
+            bFavAdd.Click += delegate
+            {
+                string cmd = (_txtCmd.Text ?? "").Trim();
+                if (cmd.Length == 0) return;
+                if (!_data.Favorites.Contains(cmd))
+                {
+                    _data.Favorites.Add(cmd);
+                    Store.Save(_data);
+                    RefreshFavCombo();
+                }
+            };
+            bFavDel.Click += delegate
+            {
+                if (_cmbFav.SelectedIndex < 0) return;
+                string cmd = (string)_cmbFav.Items[_cmbFav.SelectedIndex];
+                _data.Favorites.Remove(cmd);
+                Store.Save(_data);
+                RefreshFavCombo();
+            };
+            bHistClear.Click += delegate { _data.History.Clear(); Store.Save(_data); RefreshHistoryCombo(); };
+            bShell.Click += delegate
+            {
+                string cmd = (_txtShell.Text ?? "").Trim();
+                if (cmd.Length == 0) return;
+                _at.Send("AT+SYSCMD=" + cmd, 3000, true);
+            };
+            bProbe.Click += delegate { StartProbe(); };
+            return p;
+        }
+
+        // ============================================================
+        private Panel BuildSerialPage()
+        {
+            var p = new Panel();
+            var b = new Button { Text = "刷新串口列表", Location = new Point(10, 10), Size = new Size(120, 28) };
+            p.Controls.Add(b);
+            p.Controls.Add(new Label { Text = "CH340 等非模块串口也会列出；MI_02 = AT，MI_00 = DIAG，MI_06 = ADB，MI_07 = UAC2", AutoSize = true, Location = new Point(140, 16), ForeColor = Color.Gray });
+            _txtSerial = new TextBox { Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical, Location = new Point(10, 46), Size = new Size(930, 396), Font = new Font("Consolas", 9.5F), Anchor = AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right };
+            p.Controls.Add(_txtSerial);
+            b.Click += delegate { RefreshSerialList(); };
+            return p;
+        }
+
+        // ============================================================
+        //  top bar / connection
+        // ============================================================
+        private void RefreshPorts()
+        {
+            string cur = _cmbPort.Text;
+            _cmbPort.Items.Clear();
+            string[] names = SerialPort.GetPortNames();
+            Array.Sort(names);
+            foreach (string n in names) _cmbPort.Items.Add(n);
+            string at = AtLink.FindAtPort();
+            if (at != null && !_cmbPort.Items.Contains(at)) _cmbPort.Items.Add(at);
+            if (cur.Length > 0 && _cmbPort.Items.Contains(cur)) _cmbPort.Text = cur;
+            else if (at != null) _cmbPort.Text = at;
+            else if (_cmbPort.Items.Count > 0) _cmbPort.SelectedIndex = 0;
+        }
+
+        private void TryOpenSelected()
+        {
+            string name = _cmbPort.Text;
+            if (name.Length == 0) { RefreshPorts(); name = _cmbPort.Text; }
+            if (name.Length == 0) { _log.Add(LogSource.System, "没有可用串口（检查模块是否插入）"); return; }
+            if (_at.Open(name))
+            {
+                _data.Settings.LastPort = name;
+                Store.Save(_data);
+                OnConnected(name);
+            }
+            else SetDisconnectedUi();
+        }
+
+        private void OnConnected(string name)
+        {
+            _btnConnect.Text = "断开";
+            _lblConn.Text = "已连接 " + name;
+            _lblConn.ForeColor = Color.ForestGreen;
+            RefreshDeviceInfo();
+            RefreshNics();
+        }
+
+        private void SetDisconnectedUi()
+        {
+            _btnConnect.Text = "连接";
+            _lblConn.Text = "未连接";
+            _lblConn.ForeColor = Color.Firebrick;
+            _lblModel.Text = "型号: —";
+            _lblStatus.Text = "未连接";
+        }
+
+        private bool Confirm(string text)
+        {
+            return MessageBox.Show(this, text, "确认", MessageBoxButtons.OKCancel, MessageBoxIcon.Question) == DialogResult.OK;
+        }
+
+        private void RunLater(int ms, Action a)
+        {
+            var t = new System.Windows.Forms.Timer { Interval = ms };
+            t.Tick += delegate { t.Stop(); t.Dispose(); try { a(); } catch (Exception ex) { _log.Add(LogSource.System, "延迟任务错误: " + ex.Message); } };
+            t.Start();
+        }
+
+        private void ReconnectAfterReenum(int initialDelayMs)
+        {
+            _at.Close();
+            SetDisconnectedUi();
+            RunLater(initialDelayMs, delegate
+            {
+                _reconnectTries = 0;
+                var t = new System.Windows.Forms.Timer { Interval = 1000 };
+                _tReconnect = t;
+                t.Tick += delegate
+                {
+                    _reconnectTries++;
+                    string p = AtLink.FindAtPort();
+                    if (p != null)
+                    {
+                        RefreshPorts();
+                        _cmbPort.Text = p;
+                        if (_at.Open(p))
+                        {
+                            t.Stop();
+                            t.Dispose();
+                            _tReconnect = null;
+                            _data.Settings.LastPort = p;
+                            Store.Save(_data);
+                            OnConnected(p);
+                            _log.Add(LogSource.Device, "已自动重连 " + p);
+                            return;
+                        }
+                    }
+                    if (_reconnectTries > 75)
+                    {
+                        t.Stop();
+                        t.Dispose();
+                        _tReconnect = null;
+                        _log.Add(LogSource.Device, "等待重连超时（约 75 秒），请手动刷新串口并连接");
+                    }
+                };
+                t.Start();
+                _log.Add(LogSource.Device, "等待模块重新枚举 USB（最多约 75 秒）...");
+            });
+        }
+
+        // ============================================================
+        //  snapshot / device
+        // ============================================================
+        private void RenderSnapshot()
+        {
+            _lblModel.Text = _snap.RenderModelLine();
+            _lblStatus.Text = _snap.RenderStatus();
+            _txtDevice.Text = _snap.RenderDeviceText();
+        }
+
+        private void RefreshDeviceInfo()
+        {
+            if (!_at.IsOpen) { _txtDevice.Text = "未连接"; return; }
+            var s = DeviceOps.ReadAll(_at);
+            CopySnap(s);
+            RenderSnapshot();
+            _log.Add(LogSource.Device, "设备信息已刷新");
+        }
+
+        private void CopySnap(DeviceSnapshot s)
+        {
+            _snap.Port = s.Port;
+            _snap.Manufacturer = s.Manufacturer;
+            _snap.Model = s.Model;
+            _snap.Revision = s.Revision;
+            _snap.Imei = s.Imei;
+            _snap.Iccid = s.Iccid;
+            _snap.Sim = s.Sim;
+            _snap.SimSlot = s.SimSlot;
+            _snap.Operator = s.Operator;
+            _snap.SignalShort = s.SignalShort;
+            _snap.Rssi = s.Rssi;
+            _snap.Reg = s.Reg;
+            _snap.RegShort = s.RegShort;
+            _snap.UsbMode = s.UsbMode;
+            _snap.Adb = s.Adb;
+            _snap.Gtr = s.Gtr;
+            _snap.Ip = s.Ip;
+            _snap.Pdp = s.Pdp;
+            _snap.CidIp = s.CidIp;
+        }
+
+        // ============================================================
+        //  log
+        // ============================================================
+        private static string SrcShort(LogSource s)
+        {
+            switch (s)
+            {
+                case LogSource.At: return "AT";
+                case LogSource.Device: return "DEV";
+                case LogSource.Net: return "NET";
+                case LogSource.Voice: return "VOICE";
+                case LogSource.System: return "SYS";
+            }
+            return "?";
+        }
+
+        private bool MatchesFilter(LogEntry e)
+        {
+            int idx = _cmbLogFilter != null ? _cmbLogFilter.SelectedIndex : 0;
+            return idx <= 0 || (int)e.Source == idx - 1;
+        }
+
+        private void OnLogAdded(LogEntry e)
+        {
+            if (InvokeRequired)
+            {
+                try { BeginInvoke(new Action<LogEntry>(OnLogAdded), e); } catch { }
+                return;
+            }
+            if (_logBox == null || !MatchesFilter(e)) return;
+            AppendLogLine(e);
+        }
+
+        private void AppendLogLine(LogEntry e)
+        {
+            if (_logBox.TextLength > 120000) _logBox.Text = _logBox.Text.Substring(_logBox.TextLength - 60000);
+            _logBox.AppendText("[" + e.Time.ToString("HH:mm:ss") + "][" + SrcShort(e.Source) + "] " + e.Text + "\r\n");
+            if (_chkAutoScroll.Checked)
+            {
+                _logBox.SelectionStart = _logBox.TextLength;
+                _logBox.ScrollToCaret();
+            }
+        }
+
+        private void RebuildLogView()
+        {
+            _logBox.Clear();
+            if (InvokeRequired) return;
+            foreach (var e in _log.Snapshot())
+            {
+                if (MatchesFilter(e)) AppendLogLine(e);
+            }
+        }
+
+        private static string Redact(string s)
+        {
+            return Regex.Replace(s ?? "", @"\b\d{7,}\b", delegate(Match m)
+            {
+                string v = m.Value;
+                if (v.Length <= 5) return v;
+                return v.Substring(0, 3) + new string('*', v.Length - 5) + v.Substring(v.Length - 2);
+            });
+        }
+
+        // ============================================================
+        //  AT page
+        // ============================================================
+        private void SendAtCommand(string cmd)
+        {
+            if (cmd.Length == 0) return;
+            _at.Send(cmd, (int)_numTimeout.Value, true);
+            AddHistory(cmd);
+        }
+
+        private void AddHistory(string cmd)
+        {
+            _data.History.Remove(cmd);
+            _data.History.Insert(0, cmd);
+            while (_data.History.Count > 50) _data.History.RemoveAt(_data.History.Count - 1);
+            Store.Save(_data);
+            RefreshHistoryCombo();
+        }
+
+        private void RefreshFavCombo()
+        {
+            _loadingUi = true;
+            _cmbFav.Items.Clear();
+            foreach (var f in _data.Favorites) _cmbFav.Items.Add(f);
+            _loadingUi = false;
+        }
+
+        private void RefreshHistoryCombo()
+        {
+            _loadingUi = true;
+            _cmbHist.Items.Clear();
+            foreach (var h in _data.History) _cmbHist.Items.Add(h);
+            _loadingUi = false;
+        }
+
+        private void StartProbe()
+        {
+            if (!_at.IsOpen) { _log.Add(LogSource.System, "串口未连接"); return; }
+            _probeList = new List<string>(ProbeCommands);
+            _probeIdx = 0;
+            _cap.Clear();
+            _txtCap.Text = "正在探测…\r\n";
+            if (_tProbe == null)
+            {
+                _tProbe = new System.Windows.Forms.Timer { Interval = 120 };
+                _tProbe.Tick += delegate { ProbeTick(); };
+            }
+            _tProbe.Start();
+        }
+
+        private void ProbeTick()
+        {
+            if (!_at.IsOpen || _probeList == null) { if (_tProbe != null) _tProbe.Stop(); return; }
+            if (_at.Busy) return;
+            if (_probeIdx >= _probeList.Count)
+            {
+                _tProbe.Stop();
+                _log.Add(LogSource.At, "能力探测完成");
+                return;
+            }
+            string c = _probeList[_probeIdx++];
+            string r = _at.Send(c, 1000, false);
+            string res;
+            if (r.IndexOf("ERROR", StringComparison.Ordinal) >= 0 || r.IndexOf("COMMAND NOT SUPPORT", StringComparison.Ordinal) >= 0) res = "不支持";
+            else if (r.Trim().Length == 0) res = "无响应";
+            else res = "支持";
+            _cap[c] = res;
+            _txtCap.AppendText(c + "  →  " + res + "\r\n");
+        }
+
+        // ============================================================
+        //  voice
+        // ============================================================
+        private void OnRingDetected(string clip)
+        {
+            UpdateCallLabelFromRing();
+            if (_chkNotify == null || !_chkNotify.Checked) return;
+            if (_ringShown) return;
+            _ringShown = true;
+            string num = _clip.Length > 0 ? _clip : (clip ?? "");
+            DialogResult r = MessageBox.Show(this,
+                "来电：" + (num.Length > 0 ? num : "未知号码") + "\n\n是 = 接听     否 = 挂断     取消 = 忽略",
+                "VoGT+ Toolbox 来电提醒", MessageBoxButtons.YesNoCancel, MessageBoxIcon.Information, MessageBoxDefaultButton.Button1);
+            if (r == DialogResult.Yes) _at.Send("ATA", 1500, true);
+            else if (r == DialogResult.No) _at.Send("ATH", 1500, true);
+            _clip = "";
+        }
+
+        private void OnClipDetected(string clip)
+        {
+            _clip = clip ?? "";
+            if (_lblCall != null && !_at.Busy && _tCall != null)
+            {
+                // do not overwrite an active call state label too eagerly
+            }
+            UpdateCallLabelFromRing();
+        }
+
+        private void OnCallEnded()
+        {
+            _ringShown = false;
+            _clip = "";
+            if (_lblCall != null) _lblCall.Text = "通话状态：空闲";
+        }
+
+        private void UpdateCallLabelFromRing()
+        {
+            if (_lblCall != null) _lblCall.Text = "通话状态：来电振铃 " + (_clip.Length > 0 ? _clip : "");
+        }
+
+        private void UpdateCallState()
+        {
+            if (!_at.IsOpen || _at.Busy) return;
+            string r = _at.Send("AT+CLCC", 1200, false);
+            var sb = new StringBuilder();
+            bool any = false;
+            foreach (string raw in r.Replace("\r", "").Split('\n'))
+            {
+                var m = Regex.Match(raw, @"\+CLCC:\s*(\d+),(\d+),(\d+),(\d+),(\d+),""([^""]*)"",(\d+)");
+                if (!m.Success) continue;
+                any = true;
+                int dir = int.Parse(m.Groups[2].Value);
+                int stat = int.Parse(m.Groups[3].Value);
+                string num = m.Groups[6].Value;
+                string st = stat == 0 ? "通话中" : stat == 1 ? "保持" : stat == 2 ? "呼出中" : stat == 3 ? "振铃(呼出)" : stat == 4 ? "来电振铃" : stat == 5 ? "等待" : ("状态" + stat);
+                sb.Append((dir == 0 ? "呼出 " : "来电 ") + (num.Length > 0 ? num + " " : "") + st + "；");
+            }
+            _lblCall.Text = "通话状态：" + (any ? sb.ToString() : "空闲");
+            if (!any) { _ringShown = false; _clip = ""; }
+        }
+
+        // ============================================================
+        //  net diag
+        // ============================================================
+        private void RefreshNetDiag()
+        {
+            if (!_at.IsOpen) { _txtNet.Text = "未连接"; return; }
+            _txtNet.Text = "正在读取 AT+GTCCINFO? ...";
+            Application.DoEvents();
+            string text = DiagOps.ReadNet(_at);
+            _txtNet.Text = text;
+        }
+
+        // ============================================================
+        //  connection
+        // ============================================================
+        private void StartData()
+        {
+            if (!_at.IsOpen) { _log.Add(LogSource.Net, "串口未连接"); return; }
+            string apn = (_txtApn.Text ?? "").Trim();
+            int cid = (int)_numCid.Value;
+            _log.Add(LogSource.Net, "== 启动上网: APN=" + apn + " CID=" + cid + " ==");
+            _at.Send("AT+CGDCONT=" + cid + ",\"IP\",\"" + apn + "\"", 1500, true);
+            _at.Send("AT+CGACT=1," + cid, 2500, true);
+            Thread.Sleep(500);
+            _at.Send("AT+GTRNDIS=0," + cid, 1500, true);
+            Thread.Sleep(300);
+            _at.Send("AT+GTRNDIS=1," + cid, 3000, true);
+            Thread.Sleep(600);
+            NetStatus();
+            _log.Add(LogSource.Net, "上网命令已发送。若网卡 IP 仍为 169.254.*，稍等几秒再点“刷新IP / 刷新网卡”。");
+        }
+
+        private void StopData()
+        {
+            if (!_at.IsOpen) { _log.Add(LogSource.Net, "串口未连接"); return; }
+            int cid = (int)_numCid.Value;
+            _log.Add(LogSource.Net, "== 断开上网 ==");
+            _at.Send("AT+GTRNDIS=0," + cid, 1500, true);
+            _at.Send("AT+CGACT=0," + cid, 1500, true);
+            RefreshNics();
+        }
+
+        private void NetStatus()
+        {
+            if (!_at.IsOpen) { _log.Add(LogSource.Net, "串口未连接"); return; }
+            string r1 = _at.Send("AT+GTUSBMODE?", 1200, true);
+            string r2 = _at.Send("AT+GTRNDIS?", 1500, true);
+            _at.Send("AT+CGACT?", 1500, true);
+            _at.Send("AT+CGPADDR=1", 1500, true);
+            _at.Send("AT+CEREG?", 1200, true);
+            _at.Send("AT+CSQ", 1200, true);
+            string mode = DeviceOps.Val(r1, @"\+GTUSBMODE:\s*(\d+)");
+            string st, ip;
+            DeviceOps.ParseGtr(r2, out st, out ip);
+            _lblNetState.Text = "数据：GTRNDIS=" + st + (ip.Length > 0 ? "  IP=" + ip : "") + "  |  USB模式=" + (mode.Length > 0 ? mode : "?");
+            _lblNetState.ForeColor = (st == "1") ? Color.ForestGreen : Color.DarkOrange;
+            RefreshNics();
+        }
+
+        private void RefreshNics()
+        {
+            var sb = new StringBuilder();
+            string pickName = null, pickDesc = null, pickIp = null;
+            try
+            {
+                foreach (var ni in NetworkInterface.GetAllNetworkInterfaces())
+                {
+                    if (ni.NetworkInterfaceType == NetworkInterfaceType.Loopback) continue;
+                    string ip4 = "";
+                    try
+                    {
+                        foreach (var ua in ni.GetIPProperties().UnicastAddresses)
+                        {
+                            if (ua.Address.AddressFamily == AddressFamily.InterNetwork) { ip4 = ua.Address.ToString(); break; }
+                        }
+                    }
+                    catch { }
+                    string desc = ni.Description ?? "";
+                    string nm = ni.Name ?? "";
+                    sb.AppendLine(nm + " | " + desc + " | " + ni.OperationalStatus + " | " + ip4);
+                    bool cand = (desc.IndexOf("Baiwang", StringComparison.OrdinalIgnoreCase) >= 0) ||
+                                (desc.IndexOf("NDIS", StringComparison.OrdinalIgnoreCase) >= 0) ||
+                                (desc.IndexOf("ECM", StringComparison.OrdinalIgnoreCase) >= 0) ||
+                                (desc.IndexOf("Remote", StringComparison.OrdinalIgnoreCase) >= 0) ||
+                                (desc.IndexOf("USB", StringComparison.OrdinalIgnoreCase) >= 0) ||
+                                (desc.IndexOf("RNDIS", StringComparison.OrdinalIgnoreCase) >= 0);
+                    if (cand)
+                    {
+                        bool curBad = pickIp == null || pickIp.Length == 0 || pickIp.StartsWith("169.254");
+                        bool newGood = ip4.Length > 0 && !ip4.StartsWith("169.254");
+                        if (pickName == null || (curBad && newGood))
+                        {
+                            pickName = nm; pickDesc = desc; pickIp = ip4;
+                        }
+                    }
+                }
+            }
+            catch (Exception ex) { sb.AppendLine("枚举网卡失败: " + ex.Message); }
+            _txtNics.Text = sb.ToString();
+            if (pickName != null)
+            {
+                _lblAdapter.Text = "网卡：" + pickName + " | " + pickDesc + " | IP=" + (pickIp != null && pickIp.Length > 0 ? pickIp : "无");
+                _lblAdapter.ForeColor = (pickIp != null && pickIp.Length > 0 && !pickIp.StartsWith("169.254")) ? Color.ForestGreen : Color.DarkOrange;
+            }
+            else
+            {
+                _lblAdapter.Text = "网卡：未找到 Baiwang/NDIS/ECM 适配器";
+                _lblAdapter.ForeColor = Color.Firebrick;
+            }
+        }
+
+        private void RunProcess(string file, string args, bool hidden)
+        {
+            Task.Run(delegate
+            {
+                try
+                {
+                    var psi = new ProcessStartInfo(file, args) { UseShellExecute = false, CreateNoWindow = hidden, RedirectStandardOutput = true, RedirectStandardError = true };
+                    using (var p = Process.Start(psi))
+                    {
+                        string o = p.StandardOutput.ReadToEnd();
+                        string er = p.StandardError.ReadToEnd();
+                        p.WaitForExit(15000);
+                        _log.Add(LogSource.Net, "[" + file + " " + args + "]\r\n" + TrimText(o) + (er.Length > 0 ? "\r\n" + TrimText(er) : ""));
+                    }
+                }
+                catch (Exception ex) { _log.Add(LogSource.Net, "运行失败: " + ex.Message); }
+            });
+        }
+
+        private static string TrimText(string s)
+        {
+            s = (s ?? "").Trim();
+            if (s.Length > 1500) s = s.Substring(0, 1500) + " ...";
+            return s;
+        }
+
+        // ============================================================
+        //  serial page
+        // ============================================================
+        private void RefreshSerialList()
+        {
+            var sb = new StringBuilder();
+            sb.AppendLine("=== 串口（COM） ===");
+            var ports = AtLink.ListPorts();
+            foreach (var pd in ports)
+            {
+                sb.AppendLine(pd.Port + "  |  " + pd.Kind + "  |  " + pd.Interface + "  |  " + pd.Name);
+                sb.AppendLine("        PNP: " + pd.PnpId);
+            }
+            sb.AppendLine();
+            sb.AppendLine("=== 模块 USB 接口（VID_2CA3） ===");
+            foreach (string s in AtLink.ListModuleInterfaces()) sb.AppendLine(s);
+            sb.AppendLine();
+            sb.AppendLine("当前 AT 口候选: " + (AtLink.FindAtPort() ?? "未找到"));
+            sb.AppendLine("当前工具连接: " + (_at.IsOpen ? _at.PortName : "未连接"));
+            _txtSerial.Text = sb.ToString();
+        }
+
+        // ============================================================
+        //  self test (headless)
+        // ============================================================
+        public static void RunSelfTest(string outFile)
+        {
+            var sb = new StringBuilder();
+            try
+            {
+                var log = new LogHub();
+                var at = new AtLink(log);
+                string p = AtLink.FindAtPort();
+                sb.AppendLine("AT port: " + (p ?? "(none)"));
+                if (p != null && at.Open(p))
+                {
+                    var snap = DeviceOps.ReadAll(at);
+                    sb.AppendLine(snap.RenderDeviceText());
+                    sb.AppendLine("STATUS: " + snap.RenderStatus());
+                    sb.AppendLine();
+                    sb.AppendLine(DiagOps.ReadNet(at));
+                    sb.AppendLine();
+                    sb.AppendLine("=== AT log ===");
+                    foreach (var e in log.Snapshot()) sb.AppendLine("[" + SrcShort(e.Source) + "] " + e.Text);
+                    at.Close();
+                }
+                else sb.AppendLine("open failed");
+            }
+            catch (Exception ex) { sb.AppendLine("selftest error: " + ex.ToString()); }
+            try { File.WriteAllText(outFile, sb.ToString(), Encoding.UTF8); } catch { }
+        }
+
+        [STAThread]
+        public static void Main(string[] args)
+        {
+            if (args != null && args.Length > 0 && args[0] == "--selftest")
+            {
+                RunSelfTest(args.Length > 1 ? args[1] : "selftest.txt");
+                return;
+            }
+            Application.EnableVisualStyles();
+            Application.SetCompatibleTextRenderingDefault(false);
+            try
+            {
+                Application.Run(new MainForm());
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show("VoGT+ Toolbox 启动失败:\n" + ex.ToString(), "VoGT+ Toolbox", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+        }
+    }
+}

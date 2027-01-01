@@ -1,0 +1,93 @@
+# VoGT+ Toolbox 使用说明（V1.0）
+
+适用设备：DJI Cellular Dongle 2（IG831T / Fibocom NL668T-GL / Qualcomm MDM9607 / 9x07）
+运行环境：Windows 10 / 11（64 位）+ .NET Framework 4.x
+程序：`VoGT+ Toolbox.exe`（驱动安装程序：`VoGT+ Driver Installer.exe`，两者放在同一目录）
+
+界面：顶部工具条 + 左侧导航 + 底部实时日志
+左侧导航：**设备 / SIM / 连接 / 语音 / 网络诊断 / AT 指令 / 串口**
+
+---
+
+## 连接
+
+- 顶部“AT 串口”会自动检测 AT 口（`USB\VID_2CA3&PID_4009&MI_02`，例如 COM30）。
+- 点“连接”后自动发送 **ATI → AT → ATE0**（本模块需要先 ATI 再 AT 才会响应 AT 命令），返回 OK 才继续。
+- 连接后自动读取：型号 / 版本 / IMEI / ICCID / SIM / 信号 / 注册 / 运营商 / USB 模式 / ADB / 数据 / PDP。
+- 顶部状态栏：`SIM | 信号 | 注册 | 数据(GTRNDIS=) | USB | ADB | 运营商`；“自动刷新(20s)”会定时刷新这些状态。
+- 注意：如果 BaiwangPhone、串口助手等占用了 COM 口，需要先关闭它们。
+
+## 设备
+
+- 显示设备信息（可滚动）。
+- 按钮：刷新信息 / 打开 ADB（`AT+ADBEN=1`）/ 关闭 ADB（`AT+ADBEN=0`）/
+  USB ECM 模式 31 / USB 私有模式 30 / 重启模块（`AT+CFUN=1,1`）/
+  启用声卡（`AT+SYSCMD=/etc/init.d/bw_soundcard`）/ 刷新串口 / **安装驱动 (AT/ADB/网卡)**。
+- 切换 ADB / USB 模式 / 重启 / 启用声卡 会导致 USB 重新枚举，工具会自动重连（最长约 75 秒）。
+
+## SIM（卡槽切换）
+
+- 映射（本模块实测）：
+  - `AT+GTSWITCHSIM=0` → **物理 SIM**（自己插的实体卡，SUB1）
+  - `AT+GTSWITCHSIM=1` → **内置 SIM**（模块自带，SUB2）
+- 按钮：切到物理 SIM (0) / 切到内置 SIM (1) / 刷新 SIM 信息。
+- 显示：当前槽位；`AT+GTDUALSIM?`（sim_app, sub_app, sys_mode）；`AT+GTDUALSIM`（全部可用 SIM）；
+  `AT$QCSIMAPP?`；`AT$QCSIMSTAT?`；`AT+CPIN?`；`AT+CCID`；`AT+COPS?`；`AT+CEREG?`。
+- 切换后会重新搜网/注册、短暂断网。工具每 2 秒轮询 `AT+CPIN?`，READY 后自动刷新 SIM / 设备信息（最长约 30 秒）。
+- 实体卡切回后若显示 `SIM ERROR`：确认卡已插好，可稍等、拔插模块（断电重插）后再切一次。
+
+## 连接（上网）
+
+- **ECM 模式（USB 模式 31）**：`AT+CGDCONT=1,"IP","<APN>"` → `AT+CGACT=1,1` → `AT+GTRNDIS=0,1` → `AT+GTRNDIS=1,1`
+  → Windows 网卡由模块 DHCP 获取 IP（默认 APN `cmnet`）。
+- **私有/QMI 模式（USB 模式 30）**：驱动安装后出现 `Baiwang Wireless Ethernet Adapter`，自动可用（无需 GTRNDIS）。
+- 按钮：设置APN / 激活/去激活PDP / 启动/断开上网 / 查询状态 / 刷新网卡 / 打开网络连接 /
+  刷新IP（`ipconfig /renew`）/ 测试连通性（Ping 223.5.5.5）。
+- 网卡区优先显示描述含 Baiwang/NDIS/ECM/USB 的适配器及 IPv4；IP 为 169.254.* 时点“刷新IP”。
+
+## 语音
+
+- 拨打（`ATD<号码>;`，自动补英文分号）/ 挂断（`ATH`）/ 接听（`ATA`）/ 查询状态（`AT+CLCC`）。
+- 自动刷新通话状态（2s）；来电弹窗（`RING`/`+CLIP`：是=接听，否=挂断，取消=忽略）。
+- 本模块没有 IMS/VoLTE 状态的 AT 指令；通话音频桥接属于实验内容。
+
+## 网络诊断
+
+- 一次读取：`AT+GTCCINFO?` + `AT+CSQ` + `AT+COPS?` + `AT+CEREG?` + `AT+CREG?` + `AT+GTRAT?`。
+- 解析 LTE 服务小区（RAT/MCC/MNC/TAC/CellID/EARFCN/PCI/Band/带宽/RSSNR/RXLEV/RSRP/RSRQ）和 LTE 邻区；
+  TAC/CellID/EARFCN/PCI 按 16 进制解析；底部附带原始返回。
+
+## AT 指令
+
+- 发送任意 AT（超时可调）；常用快捷键；收藏 / 历史（保存在 `%AppData%\VoGTPlus\config.json`）。
+- 模块 shell：`AT+SYSCMD=<命令>`（不要加引号；部分命令输出可能异步/不回显）。
+- “探测指令支持”：逐条发送安全查询指令，结果写在下方文本框（当前会话）。
+
+## 串口
+
+- 列出所有 COM 端口及类型（MI_00=DIAG、MI_02=AT、MI_05=ADB、MI_06=UAC2、其它），并列出模块 USB 接口。
+
+## 日志
+
+- 底部日志按来源标记（AT/DEV/NET/VOICE/SYS），支持筛选、清空、导出 txt（可勾选“导出时脱敏”）、自动滚动。
+- “数据目录”按钮：打开 `%AppData%\VoGTPlus`。
+
+## 驱动安装
+
+- 全新电脑先运行 `VoGT+ Driver Installer.exe`（或工具箱“设备”页“安装驱动”按钮），UAC 点“是”。
+- 安装：Qualcomm AT 串口驱动（MI_02/MI_03）、ADB（MI_05）、Baiwang NDIS（MI_04，仅私有/QMI 模式）。
+- 详见 [DRIVER_INSTALL.md](DRIVER_INSTALL.md)。
+
+## 自测（命令行）
+
+```bat
+"VoGT+ Toolbox.exe" --selftest C:\temp\selftest.txt
+```
+
+无界面连接 AT 口，输出设备信息 + 网络诊断 + AT 日志，便于快速验证。
+
+## 注意
+
+- 程序未签名，首次运行可能弹 SmartScreen。
+- 当前 USB 模式若是 30（大疆私有），要切到 31 才是标准 ECM；切换会重新枚举 USB。
+- 读取模块 `/dev/mtd` 原始设备曾导致模块挂起，救砖/备份相关操作请谨慎。
