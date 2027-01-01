@@ -268,6 +268,22 @@ namespace VoGTPlus
             return false;
         }
 
+        public bool StartByName(string inName, string outName, out string error)
+        {
+            error = null;
+            List<AudioDev> ins = GetInputDevices();
+            List<AudioDev> outs = GetOutputDevices();
+            AudioDev inDev = null, outDev = null;
+            foreach (AudioDev d in ins) if (string.Equals(d.Name, inName, StringComparison.OrdinalIgnoreCase)) { inDev = d; break; }
+            foreach (AudioDev d in outs) if (string.Equals(d.Name, outName, StringComparison.OrdinalIgnoreCase)) { outDev = d; break; }
+            if (inDev == null || outDev == null)
+            {
+                error = "音频设备已变化（输入=" + (inName ?? "") + "，输出=" + (outName ?? "") + "）";
+                return false;
+            }
+            return Start(inDev.Index, outDev.Index, out error);
+        }
+
         bool TryOpen(int inDev, int outDev, int rate, int channels)
         {
             WAVEFORMATEX fmt = new WAVEFORMATEX();
@@ -2614,14 +2630,14 @@ namespace VoGTPlus
             }
             string err;
             _voicePathB = new VoiceAudioPath();
-            if (!_voicePathB.Start(pcIn.Index, modOut.Index, out err))
+            if (!_voicePathB.StartByName(pcIn.Name, modOut.Name, out err))
             {
-                _log.Add(LogSource.Voice, "上行音频打开失败（我的麦克风→模块扬声器）: " + err);
+                _log.Add(LogSource.Voice, "上行音频打开失败（我的麦克风→模块扬声器）: " + err + "；电脑麦克风=" + pcIn.Name + "，模块扬声器=" + modOut.Name);
                 try { _voicePathB.Dispose(); } catch { }
                 _voicePathB = null;
                 return false;
             }
-            _log.Add(LogSource.Voice, "上行音频已打开：电脑麦克风 → 模块扬声器");
+            _log.Add(LogSource.Voice, "上行音频已打开：电脑麦克风(" + pcIn.Name + ") → 模块扬声器(" + modOut.Name + ")");
             return true;
         }
 
@@ -2629,13 +2645,10 @@ namespace VoGTPlus
         {
             if (IsVoiceAudioRunning()) return true;
             if (_cmbAudioModIn == null || _cmbAudioPcOut == null || _cmbAudioPcIn == null || _cmbAudioModOut == null) return false;
-            if (SelectedAudioDev(_cmbAudioModIn) == null || SelectedAudioDev(_cmbAudioPcOut) == null ||
-                SelectedAudioDev(_cmbAudioPcIn) == null || SelectedAudioDev(_cmbAudioModOut) == null)
-            {
-                // The module's UAC2 output endpoint can appear a little later than
-                // the input after a module reboot; refresh once before giving up.
-                RefreshAudioDevices();
-            }
+            // Windows can reorder the waveOut device ids when the module UAC2 sound
+            // card is re-enumerated.  Re-read the list immediately before opening
+            // so a stale device index can never route the mic back to the PC speaker.
+            RefreshAudioDevices();
             AudioDev modIn = SelectedAudioDev(_cmbAudioModIn);
             AudioDev pcOut = SelectedAudioDev(_cmbAudioPcOut);
             if (modIn == null || pcOut == null)
@@ -2646,15 +2659,15 @@ namespace VoGTPlus
             }
             string err;
             _voicePathA = new VoiceAudioPath();
-            if (!_voicePathA.Start(modIn.Index, pcOut.Index, out err))
+            if (!_voicePathA.StartByName(modIn.Name, pcOut.Name, out err))
             {
-                _log.Add(LogSource.Voice, "下行音频打开失败（模块麦克风→电脑扬声器）: " + err);
+                _log.Add(LogSource.Voice, "下行音频打开失败（模块麦克风→电脑扬声器）: " + err + "；模块麦克风=" + modIn.Name + "，电脑扬声器=" + pcOut.Name);
                 try { _voicePathA.Dispose(); } catch { }
                 _voicePathA = null;
                 SetAudioHint("下行音频打开失败：" + err);
                 return false;
             }
-            _log.Add(LogSource.Voice, "下行音频已打开：模块麦克风 → 电脑扬声器");
+            _log.Add(LogSource.Voice, "下行音频已打开：模块麦克风(" + modIn.Name + ") → 电脑扬声器(" + pcOut.Name + ")");
             bool bOk = StartVoicePathB();
             if (_chkAudioMute != null && _chkAudioMute.Checked)
                 _log.Add(LogSource.Voice, "已静音上行（不发送电脑麦克风声音）");
@@ -2871,7 +2884,6 @@ namespace VoGTPlus
                 {
                     if (_at.IsOpen && !_at.Busy)
                         _at.Send("AT+SYSCMD=sh /data/voice_start.sh", 1800, true);
-                    RefreshAudioDevices();
                     if (StartVoiceAudio())
                         SetAudioHint("通话中：模块语音桥保持运行，电脑音频已接通（双向）。\r\n模块麦克风（对方）→ 电脑扬声器；电脑麦克风 → 模块扬声器。\r\n下一通电话会自动复用语音桥。");
                 }
