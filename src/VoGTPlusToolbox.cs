@@ -2628,6 +2628,14 @@ namespace VoGTPlus
         private bool StartVoiceAudio()
         {
             if (IsVoiceAudioRunning()) return true;
+            if (_cmbAudioModIn == null || _cmbAudioPcOut == null || _cmbAudioPcIn == null || _cmbAudioModOut == null) return false;
+            if (SelectedAudioDev(_cmbAudioModIn) == null || SelectedAudioDev(_cmbAudioPcOut) == null ||
+                SelectedAudioDev(_cmbAudioPcIn) == null || SelectedAudioDev(_cmbAudioModOut) == null)
+            {
+                // The module's UAC2 output endpoint can appear a little later than
+                // the input after a module reboot; refresh once before giving up.
+                RefreshAudioDevices();
+            }
             AudioDev modIn = SelectedAudioDev(_cmbAudioModIn);
             AudioDev pcOut = SelectedAudioDev(_cmbAudioPcOut);
             if (modIn == null || pcOut == null)
@@ -2863,6 +2871,7 @@ namespace VoGTPlus
                 {
                     if (_at.IsOpen && !_at.Busy)
                         _at.Send("AT+SYSCMD=sh /data/voice_start.sh", 1800, true);
+                    RefreshAudioDevices();
                     if (StartVoiceAudio())
                         SetAudioHint("通话中：模块语音桥保持运行，电脑音频已接通（双向）。\r\n模块麦克风（对方）→ 电脑扬声器；电脑麦克风 → 模块扬声器。\r\n下一通电话会自动复用语音桥。");
                 }
