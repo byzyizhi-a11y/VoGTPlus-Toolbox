@@ -1,5 +1,16 @@
 # Changelog
 
+## Android v2.0.0 (modern UI) - 2027-01-01
+
+- New Android 5.0+ (minSdk 21) app with **Kotlin + Jetpack Compose + Material 3** (`android-modern/`):
+  - Bottom navigation (设备 / 上网 / 诊断 / AT / 日志), card layout, status pills, dark/light theme, dynamic color on Android 12+.
+  - Reuses AT/USB, FrameUtil, EcmVpnService, HotspotHelper from v1; ECM now uses `UsbDeviceConnection.setInterface()` on API 21+ with raw SET_INTERFACE fallback.
+  - Same applicationId + signing key as v1; versionCode 2 so it upgrades the legacy app on Android 5.0+.
+  - Gradle 8.7 wrapper (Tencent mirror + SHA-256), AGP 8.5.2, Kotlin 2.0.21, Compose BOM 2024.09.03.
+  - Signing keystore (`android/vogtplus.keystore`) is now included in the repository so both APKs can be updated in place.
+- Legacy Android 4.0+ app (`android/`) remains available as v1.0.0 for Android 4.x devices.
+- APK release asset: `VoGTPlus-Android-v2.0.0.apk` (tag `android-v2.0.0`).
+
 ## Android v1.0.0 - 2027-01-01
 
 - New **Android 4.0+ (minSdk 14)** app (`android/`), Java + raw USB Host API, no root and no kernel `cdc_ether` required:

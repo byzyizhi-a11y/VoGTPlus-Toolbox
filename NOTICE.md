@@ -19,4 +19,11 @@ respective vendors' license terms; do not redistribute them commercially without
 permission. `VoGT+ Toolbox` is an independent project and is not affiliated with,
 endorsed by, or sponsored by DJI, Fibocom, Qualcomm, BAIWANG, Google or vivo.
 
+The Android v2 app uses open-source libraries: Kotlin (Apache-2.0), AndroidX /
+Jetpack Compose / Material Components (Apache-2.0), Gradle (Apache-2.0) and the
+Android Gradle Plugin (Apache-2.0). The self-signed Android signing key
+(`android/vogtplus.keystore`, password documented in the build scripts) is provided
+only so that v1/v2 APKs can be updated in place; only install releases from this
+repository.
+
 Device names and trademarks mentioned in this project belong to their respective owners.
