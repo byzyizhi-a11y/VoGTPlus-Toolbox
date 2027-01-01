@@ -1,5 +1,16 @@
 # Changelog
 
+## Windows v1.2.0 (unreleased)
+
+- **语音页新增 Windows 双向通话音频：**
+  - 模块 UAC2 声卡（`麦克风/扬声器 (Source/Sink)`）↔ 电脑麦克风/扬声器；WinMM 双向桥接，自动识别设备并支持静音、测试、刷新。
+  - 通话自动模式：检测到带号码的已接通电话后启动模块语音桥并接通音频；通话结束仅关闭电脑音频，模块语音桥保持常驻、跨通话复用。
+  - 手动控制：启动语音桥、接通/停止音频、测试音频、静音上行。
+  - 新增 **安装语音桥**：通过随包 `platform-tools/adb.exe` 将 `voice/vogt_voice` 与启动脚本推送到模块 `/data`。
+- **模块侧语音桥（`vogt_voice`）：** 用户态 AFE SEC_AUXPCM + CVP/IVPCM + UAC2 桥；在 CMCC 实体卡 10086 通话中实测下行音频到 Windows（5s 录音 RMS≈6693），通话中 UAC2 上下行 ALSA 流均成功打开；模块重启后首通自动启动/跨通话复用已验证。
+- 发布包新增 `voice/`、`platform-tools/`（含 ADB 与 NOTICE）；构建脚本自动复制。
+- 已知限制：语音桥需在通话接通后首次启动，重启模块会重置；无号码来电不会自动触发，需要手动启动/接通；当前不提供通话中停止语音桥（避免留下孤立语音会话）；未做长通话/多设备并发压测。
+
 ## Windows v1.1.0 - 2027-01-01
 
 - New **短信** page in VoGT+ Toolbox: inbox list (index / status / sender / date / preview, newest first), full message view, refresh (manual + optional 10s auto), delete selected, send (PDU / UCS2, 70-char single segment), own number + storage/read counters.

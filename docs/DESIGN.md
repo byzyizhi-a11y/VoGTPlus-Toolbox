@@ -1,4 +1,4 @@
-﻿> 注：文档中的 C:\VoGTPlus\... 等本机路径为作者环境；在本仓库中对应 `src/`（源码）与 `dist/`（构建输出），
+> 注：文档中的 C:\VoGTPlus\... 等本机路径为作者环境；在本仓库中对应 `src/`（源码）与 `dist/`（构建输出），
 > 设备相关的实测/AT 备注见 [MODULE_AT_NOTES.md](MODULE_AT_NOTES.md)。
 
 # VoGT+ Toolbox 设计方案（Windows 优先版）
@@ -58,7 +58,7 @@
 - 切换 ADB/USB 模式会重新枚举 USB，COM 口可能消失/换号 → 需按 VID/PID/MI_02 自动重连。
 - USB 模式 30 = 大疆私有组合（无标准 ECM 网卡）；**上网需要 31**。
 - 模块上读取 `mtd` 原始字符设备曾导致模块挂起（需拔插）；备份/救砖相关操作必须用安全方式（`/dev/mtdblockN` + 限长读取），且放在独立确认流程里。
-- 语音音频：AP 侧 QDSP6 音频栈被裁（内核无 q6voice/q6afe/q6adm/q6asm、无 voice ALSA 卡）；已做 UAC2 虚拟声卡 + APR 语音会话控制面，但**通话音频桥接未完成**（IVPCM 无数据；原厂路径要 AFE/ADM/ASM + SEC_AUX_PCM）。所以语音模块只能先做“通话控制/来电/短信”，音频桥接单独实验。
+- 语音音频：AP 侧 QDSP6 音频栈被裁（内核无 q6voice/q6afe/q6adm/q6asm、无 voice ALSA 卡），但已通过**用户态语音桥**打通：模块侧 AFE SEC_AUXPCM 0x100C/0x100D → CVP → IVPCM（8k 单声道）↔ UAC2（`libtinyalsa`，48k/44.1k 2ch）；Windows 侧在工具箱内用 WinMM 将 UAC2 声卡与电脑麦/扬声器双向桥接。语音桥在通话接通后复用**通话实际使用的 MVM 句柄**，常驻进程跨通话复用；重启模块可重置。当前不做通话中重启语音桥。
 
 ---
 
@@ -70,7 +70,7 @@
 | 2 | AT 指令中心 | **保留**：AT 终端、历史、收藏、自定义、超时、响应高亮、`AT+SYSCMD` shell、能力探测（自动试指令并记录支持矩阵） | V1.0 |
 | 3 | 网络诊断 | **保留但换数据源**：`AT+GTCCINFO?` 解析服务/邻区（RAT/MCC/MNC/TAC/CellID/EARFCN/PCI/band/带宽/RSSNR/RXLEV/RSRP/RSRQ），加 CSQ/COPS/CEREG、RAT；不做 QENG/QCSQ/QCAINFO；可加历史曲线（自绘） | V1.0 |
 | 4 | 网络连接 | **只做 ECM（模式 31）**：APN 配置集、CGDCONT/CGACT、GTRNDIS 启停、状态（GTRNDIS?/CGPADDR/CGACT?）、Windows 网卡 IP/DHCP、自动重拨看门狗、IPv4/IPv6 显示；**不做 PPP/MBIM/QMI** | V1.1（基本启停 V1.0 保留） |
-| 5 | Voice & IMS Lab | **缩小**：通话控制（ATD/ATA/ATH/CLCC）、来电弹窗（RING/+CLIP）、通话记录；短信（CMGF=1、CMGL/CMGS、到达通知、收发记录）；**IMS/VoLTE 状态显示为“不支持/未知”**（无 AT 接口）；音频桥接（UAC2/IVPCM）标记为实验项单独页 | V1.2 |
+| 5 | Voice & IMS Lab | **缩小**：通话控制（ATD/ATA/ATH/CLCC）、来电弹窗（RING/+CLIP）、通话记录；短信（CMGF=1、CMGL/CMGS、到达通知、收发记录）；**IMS/VoLTE 状态显示为“不支持/未知”**（无 AT 接口）；**UAC2 双向通话音频已集成到语音页**（模块语音桥 + 电脑麦/扬声器桥接、自动启动、ADB 安装） | V1.2 |
 | 6 | 日志中心 | **保留**：统一日志（AT 收发、设备事件、网络、脚本、UI 操作），来源/级别过滤、搜索、自动滚动、导出 txt、脱敏开关 | V1.0 |
 | 7 | 固件管理 | **改为“固件与救砖（只读+资源）”**：固件信息、型号/版本校验、EDL 资源包（`prog_nand_firehose_9x07.mbn`、分区表、本地镜像 SHA256）、EFS/NV 备份（ADB + `/dev/mtdblock` 限长读取，需确认）；**应用内不自动刷机**、无 OTA | V1.3 |
 | 8 | 脚本中心 | **保留**：步骤脚本（发送 AT、等待响应、期望匹配、延时、变量、循环）、导入导出 JSON、执行记录 | V1.3 |
@@ -92,7 +92,7 @@
 |---|---|
 | **V1.0** | 核心框架（串口/AT/日志/能力探测）＋ 设备管理（含串口）＋ AT 指令中心 ＋ 网络诊断（GTCCINFO 解析）＋ 现有拨号/上网/ADB 功能保留（不回归） |
 | **V1.1** | 连接管理增强（APN 配置集、自动重拨看门狗、IPv6、网卡/IP 状态刷新）＋ 流量监控 ＋ 网络测试（Ping/DNS/丢包） |
-| **V1.2** | 语音/短信：来电提醒、通话记录、短信收发/列表；语音音频实验页（UAC2 状态、APR/IVPCM 状态） |
+| **V1.2** | 语音/短信：来电提醒、通话记录、短信收发/列表；**语音音频已集成**（UAC2 双向、模块语音桥自动启动/常驻、ADB 安装） |
 | **V1.3** | 脚本中心 ＋ 诊断报告（脱敏）＋ 固件与救砖资源（只读、EDL 资源、EFS/NV 备份）＋ 能力矩阵持久化 |
 | **V2.0** | 跨平台重构（Tauri 或等价）、更新中心、更多模块（Quectel 等）适配 |
 

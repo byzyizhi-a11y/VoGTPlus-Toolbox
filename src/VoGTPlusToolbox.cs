@@ -4,6 +4,7 @@
 // Pages: 设备 / 连接 / 语音 / 网络诊断 / AT 指令 / 串口
 // Extra: --selftest <outfile> runs headless AT diagnostics (for verification).
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
@@ -15,6 +16,7 @@ using System.Management;
 using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
@@ -111,6 +113,298 @@ namespace VoGTPlus
             }
             catch { }
         }
+    }
+
+    // ===================== voice audio (WinMM UAC2 <-> PC mic/speaker) =====================
+    public sealed class AudioDev
+    {
+        public int Index;
+        public string Name;
+        public AudioDev(int index, string name) { Index = index; Name = name ?? ""; }
+        public override string ToString() { return Name; }
+    }
+
+    /// <summary>
+    /// One bidirectional WinMM path: records from inDev and plays to outDev.
+    /// Used for both (module mic -> PC speaker) and (PC mic -> module speaker).
+    /// </summary>
+    public sealed class VoiceAudioPath : IDisposable
+    {
+        [StructLayout(LayoutKind.Sequential)]
+        struct WAVEFORMATEX
+        {
+            public ushort wFormatTag;
+            public ushort nChannels;
+            public uint nSamplesPerSec;
+            public uint nAvgBytesPerSec;
+            public ushort nBlockAlign;
+            public ushort wBitsPerSample;
+            public ushort cbSize;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct WAVEHDR
+        {
+            public IntPtr lpData;
+            public uint dwBufferLength;
+            public uint dwBytesRecorded;
+            public IntPtr dwUser;
+            public uint dwFlags;
+            public uint dwLoops;
+            public IntPtr lpNext;
+            public IntPtr reserved;
+        }
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        struct WAVEINCAPS
+        {
+            public ushort wMid, wPid;
+            public uint vDriverVersion;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string szPname;
+            public uint dwFormats;
+            public ushort wChannels, wReserved1;
+        }
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        struct WAVEOUTCAPS
+        {
+            public ushort wMid, wPid;
+            public uint vDriverVersion;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string szPname;
+            public uint dwFormats;
+            public ushort wChannels, wReserved1;
+            public uint dwSupport;
+        }
+
+        const uint CALLBACK_NULL = 0x00000000;
+        const uint CALLBACK_EVENT = 0x00050000;
+        const uint WHDR_DONE = 0x00000001;
+
+        [DllImport("winmm.dll")] static extern uint waveInGetNumDevs();
+        [DllImport("winmm.dll", CharSet = CharSet.Unicode)] static extern uint waveInGetDevCaps(IntPtr uDeviceID, ref WAVEINCAPS caps, uint cb);
+        [DllImport("winmm.dll")] static extern uint waveOutGetNumDevs();
+        [DllImport("winmm.dll", CharSet = CharSet.Unicode)] static extern uint waveOutGetDevCaps(IntPtr uDeviceID, ref WAVEOUTCAPS caps, uint cb);
+        [DllImport("winmm.dll")] static extern uint waveInOpen(out IntPtr hwi, IntPtr uDeviceID, ref WAVEFORMATEX wfx, IntPtr callback, IntPtr instance, uint flags);
+        [DllImport("winmm.dll")] static extern uint waveInPrepareHeader(IntPtr hwi, IntPtr hdr, uint cb);
+        [DllImport("winmm.dll")] static extern uint waveInUnprepareHeader(IntPtr hwi, IntPtr hdr, uint cb);
+        [DllImport("winmm.dll")] static extern uint waveInAddBuffer(IntPtr hwi, IntPtr hdr, uint cb);
+        [DllImport("winmm.dll")] static extern uint waveInStart(IntPtr hwi);
+        [DllImport("winmm.dll")] static extern uint waveInStop(IntPtr hwi);
+        [DllImport("winmm.dll")] static extern uint waveInReset(IntPtr hwi);
+        [DllImport("winmm.dll")] static extern uint waveInClose(IntPtr hwi);
+        [DllImport("winmm.dll")] static extern uint waveOutOpen(out IntPtr hwo, IntPtr uDeviceID, ref WAVEFORMATEX wfx, IntPtr callback, IntPtr instance, uint flags);
+        [DllImport("winmm.dll")] static extern uint waveOutPrepareHeader(IntPtr hwo, IntPtr hdr, uint cb);
+        [DllImport("winmm.dll")] static extern uint waveOutUnprepareHeader(IntPtr hwo, IntPtr hdr, uint cb);
+        [DllImport("winmm.dll")] static extern uint waveOutWrite(IntPtr hwo, IntPtr hdr, uint cb);
+        [DllImport("winmm.dll")] static extern uint waveOutReset(IntPtr hwo);
+        [DllImport("winmm.dll")] static extern uint waveOutClose(IntPtr hwo);
+
+        public static List<AudioDev> GetInputDevices()
+        {
+            var list = new List<AudioDev>();
+            uint n = waveInGetNumDevs();
+            for (uint i = 0; i < n; i++)
+            {
+                WAVEINCAPS c = new WAVEINCAPS();
+                if (waveInGetDevCaps(new IntPtr((int)i), ref c, (uint)Marshal.SizeOf(typeof(WAVEINCAPS))) == 0)
+                    list.Add(new AudioDev((int)i, c.szPname));
+            }
+            return list;
+        }
+
+        public static List<AudioDev> GetOutputDevices()
+        {
+            var list = new List<AudioDev>();
+            uint n = waveOutGetNumDevs();
+            for (uint i = 0; i < n; i++)
+            {
+                WAVEOUTCAPS c = new WAVEOUTCAPS();
+                if (waveOutGetDevCaps(new IntPtr((int)i), ref c, (uint)Marshal.SizeOf(typeof(WAVEOUTCAPS))) == 0)
+                    list.Add(new AudioDev((int)i, c.szPname));
+            }
+            return list;
+        }
+
+        IntPtr _hIn, _hOut;
+        AutoResetEvent _evt;
+        Thread _inThread, _outThread;
+        volatile bool _stop;
+        readonly ConcurrentQueue<byte[]> _q = new ConcurrentQueue<byte[]>();
+        readonly List<IntPtr> _inHdrs = new List<IntPtr>();
+        readonly List<IntPtr> _inBufs = new List<IntPtr>();
+        readonly int _hdrSize = Marshal.SizeOf(typeof(WAVEHDR));
+        int _rate;
+        int _blockAlign = 2;
+
+        public bool IsRunning { get { return _hIn != IntPtr.Zero; } }
+
+        public bool Start(int inDev, int outDev, out string error)
+        {
+            error = null;
+            // Module UAC2: playback to host 48000/2ch, capture from host 44100/2ch.
+            // PC devices generally support both.  Try common formats first.
+            int[][] fmts = new int[][]
+            {
+                new int[] { 1, 8000 }, new int[] { 1, 16000 },
+                new int[] { 2, 44100 }, new int[] { 2, 48000 },
+                new int[] { 1, 48000 }, new int[] { 1, 44100 },
+                new int[] { 2, 8000 }, new int[] { 2, 16000 }
+            };
+            foreach (int[] f in fmts)
+            {
+                if (TryOpen(inDev, outDev, f[1], f[0]))
+                {
+                    _rate = f[1];
+                    _blockAlign = f[0] * 2;
+                    _evt = new AutoResetEvent(false);
+                    _stop = false;
+                    StartCapture();
+                    _inThread = new Thread(CaptureLoop); _inThread.IsBackground = true; _inThread.Start();
+                    _outThread = new Thread(PlayLoop); _outThread.IsBackground = true; _outThread.Start();
+                    return true;
+                }
+            }
+            error = "无法打开音频设备（8000/16000/44100/48000 Hz 均失败，或设备被占用）";
+            return false;
+        }
+
+        bool TryOpen(int inDev, int outDev, int rate, int channels)
+        {
+            WAVEFORMATEX fmt = new WAVEFORMATEX();
+            fmt.wFormatTag = 1;
+            fmt.nChannels = (ushort)channels;
+            fmt.nSamplesPerSec = (uint)rate;
+            fmt.wBitsPerSample = 16;
+            fmt.nBlockAlign = (ushort)(channels * 2);
+            fmt.nAvgBytesPerSec = (uint)(rate * channels * 2);
+            fmt.cbSize = 0;
+
+            IntPtr hIn = IntPtr.Zero, hOut = IntPtr.Zero;
+            AutoResetEvent evt = new AutoResetEvent(false);
+            uint r1 = waveInOpen(out hIn, new IntPtr(inDev), ref fmt, evt.SafeWaitHandle.DangerousGetHandle(), IntPtr.Zero, CALLBACK_EVENT);
+            if (r1 != 0) return false;
+            uint r2 = waveOutOpen(out hOut, new IntPtr(outDev), ref fmt, IntPtr.Zero, IntPtr.Zero, CALLBACK_NULL);
+            if (r2 != 0)
+            {
+                try { waveInClose(hIn); } catch { }
+                evt.Close();
+                return false;
+            }
+            _hIn = hIn; _hOut = hOut; _evt = evt;
+            return true;
+        }
+
+        void StartCapture()
+        {
+            int bufBytes = Math.Max(160, _rate * _blockAlign * 20 / 1000);
+            _inHdrs.Clear(); _inBufs.Clear();
+            for (int i = 0; i < 4; i++)
+            {
+                IntPtr buf = Marshal.AllocHGlobal(bufBytes);
+                IntPtr hdr = Marshal.AllocHGlobal(_hdrSize);
+                WAVEHDR h = new WAVEHDR();
+                h.lpData = buf;
+                h.dwBufferLength = (uint)bufBytes;
+                Marshal.StructureToPtr(h, hdr, false);
+                waveInPrepareHeader(_hIn, hdr, (uint)_hdrSize);
+                waveInAddBuffer(_hIn, hdr, (uint)_hdrSize);
+                _inBufs.Add(buf);
+                _inHdrs.Add(hdr);
+            }
+            waveInStart(_hIn);
+        }
+
+        void CaptureLoop()
+        {
+            while (!_stop)
+            {
+                try
+                {
+                    _evt.WaitOne(100);
+                    for (int i = 0; i < _inHdrs.Count; i++)
+                    {
+                        IntPtr hdrPtr = _inHdrs[i];
+                        WAVEHDR h = (WAVEHDR)Marshal.PtrToStructure(hdrPtr, typeof(WAVEHDR));
+                        if ((h.dwFlags & WHDR_DONE) == 0) continue;
+                        if (h.dwBytesRecorded > 0 && h.lpData != IntPtr.Zero)
+                        {
+                            byte[] data = new byte[h.dwBytesRecorded];
+                            Marshal.Copy(h.lpData, data, 0, data.Length);
+                            while (_q.Count > 40) { byte[] junk; _q.TryDequeue(out junk); }
+                            _q.Enqueue(data);
+                        }
+                        h.dwFlags &= ~WHDR_DONE;
+                        Marshal.StructureToPtr(h, hdrPtr, false);
+                        waveInAddBuffer(_hIn, hdrPtr, (uint)_hdrSize);
+                    }
+                }
+                catch { break; }
+            }
+        }
+
+        void PlayLoop()
+        {
+            while (!_stop)
+            {
+                try
+                {
+                    byte[] data;
+                    if (!_q.TryDequeue(out data)) { Thread.Sleep(2); continue; }
+                    if (data.Length == 0) continue;
+
+                    IntPtr buf = Marshal.AllocHGlobal(data.Length);
+                    Marshal.Copy(data, 0, buf, data.Length);
+                    IntPtr hdr = Marshal.AllocHGlobal(_hdrSize);
+                    WAVEHDR h = new WAVEHDR();
+                    h.lpData = buf;
+                    h.dwBufferLength = (uint)data.Length;
+                    Marshal.StructureToPtr(h, hdr, false);
+                    waveOutPrepareHeader(_hOut, hdr, (uint)_hdrSize);
+                    waveOutWrite(_hOut, hdr, (uint)_hdrSize);
+
+                    int guard = 0;
+                    while (!_stop && guard++ < 3000)
+                    {
+                        WAVEHDR hh = (WAVEHDR)Marshal.PtrToStructure(hdr, typeof(WAVEHDR));
+                        if ((hh.dwFlags & WHDR_DONE) != 0) break;
+                        Thread.Sleep(1);
+                    }
+                    waveOutUnprepareHeader(_hOut, hdr, (uint)_hdrSize);
+                    Marshal.FreeHGlobal(hdr);
+                    Marshal.FreeHGlobal(buf);
+                }
+                catch { break; }
+            }
+        }
+
+        public void Stop()
+        {
+            if (_hIn == IntPtr.Zero && _hOut == IntPtr.Zero) return;
+            _stop = true;
+            try { waveInStop(_hIn); } catch { }
+            try { waveInReset(_hIn); } catch { }
+            try { if (_inThread != null) _inThread.Join(600); } catch { }
+            try { if (_outThread != null) _outThread.Join(600); } catch { }
+
+            for (int i = 0; i < _inHdrs.Count; i++)
+            {
+                try { waveInUnprepareHeader(_hIn, _inHdrs[i], (uint)_hdrSize); } catch { }
+                if (_inHdrs[i] != IntPtr.Zero) Marshal.FreeHGlobal(_inHdrs[i]);
+            }
+            for (int i = 0; i < _inBufs.Count; i++)
+                if (_inBufs[i] != IntPtr.Zero) Marshal.FreeHGlobal(_inBufs[i]);
+            _inHdrs.Clear(); _inBufs.Clear();
+
+            try { if (_hOut != IntPtr.Zero) waveOutReset(_hOut); } catch { }
+            try { if (_hIn != IntPtr.Zero) waveInClose(_hIn); } catch { }
+            try { if (_hOut != IntPtr.Zero) waveOutClose(_hOut); } catch { }
+            _hIn = IntPtr.Zero; _hOut = IntPtr.Zero;
+            try { if (_evt != null) _evt.Close(); } catch { }
+            _evt = null;
+            while (_q.Count > 0) { byte[] junk; _q.TryDequeue(out junk); }
+        }
+
+        public void Dispose() { Stop(); }
     }
 
     // ===================== serial / AT =====================
@@ -996,6 +1290,13 @@ namespace VoGTPlus
         private TextBox _txtNumber;
         private CheckBox _chkAutoCall, _chkNotify;
         private Label _lblCall;
+        // voice audio bridge (UAC2 <-> PC)
+        private ComboBox _cmbAudioModIn, _cmbAudioPcOut, _cmbAudioPcIn, _cmbAudioModOut;
+        private CheckBox _chkAudioAuto, _chkAudioMute;
+        private Label _lblAudioHint;
+        private System.Windows.Forms.Timer _tVoiceAuto;
+        private VoiceAudioPath _voicePathA, _voicePathB;
+        private bool _voiceCallActive;
         // net diag page
         private TextBox _txtNet;
         // AT page
@@ -1062,11 +1363,15 @@ namespace VoGTPlus
                 RefreshHistoryCombo();
                 RefreshNics();
                 RefreshSerialList();
+                RefreshAudioDevices();
+                if (_tVoiceAuto != null) _tVoiceAuto.Start();
                 if (_data.Settings.LastPort.Length > 0 && _cmbPort.Items.Contains(_data.Settings.LastPort)) _cmbPort.Text = _data.Settings.LastPort;
                 _nav.SelectedIndex = 0;
             };
             FormClosing += delegate
             {
+                try { if (_tVoiceAuto != null) _tVoiceAuto.Stop(); } catch { }
+                try { StopVoiceAudio(); } catch { }
                 try { SaveSettings(); } catch { }
                 try { _at.Close(); } catch { }
             };
@@ -1528,6 +1833,47 @@ namespace VoGTPlus
             g.Controls.Add(_chkNotify);
             g.Controls.Add(new Label { Text = "拨号自动补英文分号（ATD10086;），挂断 ATH，接听 ATA。来电：是=接听，否=挂断，取消=忽略。", AutoSize = true, Location = new Point(14, 110), ForeColor = Color.Gray });
 
+            // ---- UAC2 audio bridge + module voice bridge ----
+            var g2 = new GroupBox { Text = "语音音频（模块 UAC2 ↔ 电脑麦/扬声器）", Location = new Point(10, 190), Size = new Size(930, 245), Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right };
+            p.Controls.Add(g2);
+
+            g2.Controls.Add(new Label { Text = "模块麦克风（对方的讲话）:", AutoSize = true, Location = new Point(14, 26) });
+            _cmbAudioModIn = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Location = new Point(190, 23), Size = new Size(300, 24) };
+            g2.Controls.Add(_cmbAudioModIn);
+            g2.Controls.Add(new Label { Text = "播放到（我的扬声器）:", AutoSize = true, Location = new Point(14, 56) });
+            _cmbAudioPcOut = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Location = new Point(190, 53), Size = new Size(300, 24) };
+            g2.Controls.Add(_cmbAudioPcOut);
+            g2.Controls.Add(new Label { Text = "我的麦克风:", AutoSize = true, Location = new Point(14, 86) });
+            _cmbAudioPcIn = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Location = new Point(190, 83), Size = new Size(300, 24) };
+            g2.Controls.Add(_cmbAudioPcIn);
+            g2.Controls.Add(new Label { Text = "发送到（模块扬声器）:", AutoSize = true, Location = new Point(14, 116) });
+            _cmbAudioModOut = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Location = new Point(190, 113), Size = new Size(300, 24) };
+            g2.Controls.Add(_cmbAudioModOut);
+
+            var bBridgeStart = new Button { Text = "启动语音桥", Location = new Point(510, 23), Size = new Size(100, 26) };
+            var bVoiceInstall = new Button { Text = "安装语音桥", Location = new Point(616, 23), Size = new Size(100, 26) };
+            var bAudioStart = new Button { Text = "接通音频", Location = new Point(722, 23), Size = new Size(100, 26) };
+            var bAudioStop = new Button { Text = "停止音频", Location = new Point(828, 23), Size = new Size(90, 26) };
+            var bAudioRefresh = new Button { Text = "刷新音频设备", Location = new Point(510, 53), Size = new Size(100, 26) };
+            var bAudioTest = new Button { Text = "测试音频", Location = new Point(616, 53), Size = new Size(100, 26) };
+            _chkAudioAuto = new CheckBox { Text = "通话时自动启用", AutoSize = true, Location = new Point(722, 55), Checked = true };
+            _chkAudioMute = new CheckBox { Text = "静音（不发送我的声音）", AutoSize = true, Location = new Point(510, 86) };
+            g2.Controls.Add(bBridgeStart);
+            g2.Controls.Add(bVoiceInstall);
+            g2.Controls.Add(bAudioStart);
+            g2.Controls.Add(bAudioStop);
+            g2.Controls.Add(bAudioRefresh);
+            g2.Controls.Add(bAudioTest);
+            g2.Controls.Add(_chkAudioAuto);
+            g2.Controls.Add(_chkAudioMute);
+
+            _lblAudioHint = new Label
+            {
+                Location = new Point(14, 142), Size = new Size(900, 92), AutoSize = false,
+                ForeColor = Color.Gray, Text = "语音桥未启动。自动模式下拨通后会启动模块语音桥并接通音频；语音桥启动一次后保持常驻，可跨通话复用。"
+            };
+            g2.Controls.Add(_lblAudioHint);
+
             bDial.Click += delegate
             {
                 string num = (_txtNumber.Text ?? "").Trim();
@@ -1538,6 +1884,16 @@ namespace VoGTPlus
             bHang.Click += delegate { _at.Send("ATH", 1500, true); RunLater(800, delegate { UpdateCallState(); }); };
             bAns.Click += delegate { _at.Send("ATA", 1500, true); RunLater(800, delegate { UpdateCallState(); }); };
             bClcc.Click += delegate { UpdateCallState(); };
+            bBridgeStart.Click += delegate { StartModuleBridge(); };
+            bVoiceInstall.Click += delegate { InstallVoiceBridge(); };
+            bAudioStart.Click += delegate { StartVoiceAudio(); };
+            bAudioStop.Click += delegate { StopVoiceAudio(); };
+            bAudioRefresh.Click += delegate { RefreshAudioDevices(); };
+            bAudioTest.Click += delegate { TestVoiceAudio(); };
+            _chkAudioMute.CheckedChanged += delegate { ApplyVoiceMute(); };
+
+            _tVoiceAuto = new System.Windows.Forms.Timer { Interval = 1200 };
+            _tVoiceAuto.Tick += delegate { VoiceAutoTick(); };
             return p;
         }
 
@@ -2163,6 +2519,365 @@ namespace VoGTPlus
             }
             _lblCall.Text = "通话状态：" + (any ? sb.ToString() : "空闲");
             if (!any) { _ringShown = false; _clip = ""; }
+        }
+
+        // ============================================================
+        //  voice audio bridge (module UAC2 <-> PC)
+        // ============================================================
+        private AudioDev SelectedAudioDev(ComboBox cb)
+        {
+            if (cb == null) return null;
+            return cb.SelectedItem as AudioDev;
+        }
+
+        private bool IsVoiceAudioRunning()
+        {
+            return (_voicePathA != null && _voicePathA.IsRunning) || (_voicePathB != null && _voicePathB.IsRunning);
+        }
+
+        private void SetAudioHint(string text)
+        {
+            if (_lblAudioHint != null) _lblAudioHint.Text = text ?? "";
+        }
+
+        private void RefreshAudioDevices()
+        {
+            if (_cmbAudioModIn == null) return;
+            List<AudioDev> ins = VoiceAudioPath.GetInputDevices();
+            List<AudioDev> outs = VoiceAudioPath.GetOutputDevices();
+            string keepModIn = SelectedAudioDev(_cmbAudioModIn) != null ? SelectedAudioDev(_cmbAudioModIn).Name : "";
+            string keepPcIn = SelectedAudioDev(_cmbAudioPcIn) != null ? SelectedAudioDev(_cmbAudioPcIn).Name : "";
+            string keepModOut = SelectedAudioDev(_cmbAudioModOut) != null ? SelectedAudioDev(_cmbAudioModOut).Name : "";
+            string keepPcOut = SelectedAudioDev(_cmbAudioPcOut) != null ? SelectedAudioDev(_cmbAudioPcOut).Name : "";
+
+            _cmbAudioModIn.Items.Clear(); _cmbAudioPcIn.Items.Clear();
+            _cmbAudioModOut.Items.Clear(); _cmbAudioPcOut.Items.Clear();
+            foreach (AudioDev d in ins)
+            {
+                bool mod = d.Name.IndexOf("Source/Sink", StringComparison.OrdinalIgnoreCase) >= 0;
+                if (mod) _cmbAudioModIn.Items.Add(d); else _cmbAudioPcIn.Items.Add(d);
+            }
+            foreach (AudioDev d in outs)
+            {
+                bool mod = d.Name.IndexOf("Source/Sink", StringComparison.OrdinalIgnoreCase) >= 0;
+                if (mod) _cmbAudioModOut.Items.Add(d); else _cmbAudioPcOut.Items.Add(d);
+            }
+            SelectAudioByName(_cmbAudioModIn, keepModIn);
+            SelectAudioByName(_cmbAudioPcIn, keepPcIn);
+            SelectAudioByName(_cmbAudioModOut, keepModOut);
+            SelectAudioByName(_cmbAudioPcOut, keepPcOut);
+
+            bool moduleReady = _cmbAudioModIn.Items.Count > 0 && _cmbAudioModOut.Items.Count > 0;
+            bool pcReady = _cmbAudioPcIn.Items.Count > 0 && _cmbAudioPcOut.Items.Count > 0;
+            if (!moduleReady)
+            {
+                SetAudioHint("未发现模块 UAC2 声卡（Source/Sink）。\r\n请先在“设备”页点击“启用声卡 (UAC2)”；若已启用仍没有模块麦克风/扬声器，请检查 USB 驱动或重新插拔模块。");
+            }
+            else if (!pcReady)
+            {
+                SetAudioHint("已发现模块 UAC2 声卡，但没有找到完整的电脑麦克风/扬声器设备。请刷新或检查系统音频设备。");
+            }
+            else
+            {
+                SetAudioHint("已发现模块 UAC2 声卡与电脑音频设备。\r\n自动模式下，拨通电话后会自动启动模块语音桥并接通音频；模块语音桥启动一次后保持常驻，跨通话复用。");
+            }
+        }
+
+        private void SelectAudioByName(ComboBox cb, string name)
+        {
+            if (cb == null || cb.Items.Count == 0) return;
+            if (!string.IsNullOrEmpty(name))
+            {
+                for (int i = 0; i < cb.Items.Count; i++)
+                {
+                    AudioDev d = cb.Items[i] as AudioDev;
+                    if (d != null && string.Equals(d.Name, name, StringComparison.OrdinalIgnoreCase))
+                    {
+                        cb.SelectedIndex = i;
+                        return;
+                    }
+                }
+            }
+            cb.SelectedIndex = 0;
+        }
+
+        private bool StartVoicePathB()
+        {
+            if (_chkAudioMute != null && _chkAudioMute.Checked) return true;
+            if (_voicePathB != null && _voicePathB.IsRunning) return true;
+            AudioDev pcIn = SelectedAudioDev(_cmbAudioPcIn);
+            AudioDev modOut = SelectedAudioDev(_cmbAudioModOut);
+            if (pcIn == null || modOut == null)
+            {
+                _log.Add(LogSource.Voice, "电脑麦克风或模块扬声器未选择，无法建立上行音频");
+                return false;
+            }
+            string err;
+            _voicePathB = new VoiceAudioPath();
+            if (!_voicePathB.Start(pcIn.Index, modOut.Index, out err))
+            {
+                _log.Add(LogSource.Voice, "上行音频打开失败（我的麦克风→模块扬声器）: " + err);
+                try { _voicePathB.Dispose(); } catch { }
+                _voicePathB = null;
+                return false;
+            }
+            _log.Add(LogSource.Voice, "上行音频已打开：电脑麦克风 → 模块扬声器");
+            return true;
+        }
+
+        private bool StartVoiceAudio()
+        {
+            if (IsVoiceAudioRunning()) return true;
+            AudioDev modIn = SelectedAudioDev(_cmbAudioModIn);
+            AudioDev pcOut = SelectedAudioDev(_cmbAudioPcOut);
+            if (modIn == null || pcOut == null)
+            {
+                _log.Add(LogSource.Voice, "模块麦克风或电脑扬声器未选择，无法建立下行音频");
+                SetAudioHint("缺少模块 UAC2 麦克风/扬声器。请先在“设备”页启用声卡 (UAC2)，再点“刷新音频设备”。");
+                return false;
+            }
+            string err;
+            _voicePathA = new VoiceAudioPath();
+            if (!_voicePathA.Start(modIn.Index, pcOut.Index, out err))
+            {
+                _log.Add(LogSource.Voice, "下行音频打开失败（模块麦克风→电脑扬声器）: " + err);
+                try { _voicePathA.Dispose(); } catch { }
+                _voicePathA = null;
+                SetAudioHint("下行音频打开失败：" + err);
+                return false;
+            }
+            _log.Add(LogSource.Voice, "下行音频已打开：模块麦克风 → 电脑扬声器");
+            bool bOk = StartVoicePathB();
+            if (_chkAudioMute != null && _chkAudioMute.Checked)
+                _log.Add(LogSource.Voice, "已静音上行（不发送电脑麦克风声音）");
+            if (_chkAudioMute != null && _chkAudioMute.Checked)
+                SetAudioHint("电脑音频已接通（上行静音）。\r\n模块麦克风（对方）→ 电脑扬声器。\r\n模块语音桥启动一次后保持常驻，跨通话复用。");
+            else if (bOk)
+                SetAudioHint("电脑音频已接通（双向）。\r\n模块麦克风（对方）→ 电脑扬声器；电脑麦克风 → 模块扬声器。\r\n模块语音桥启动一次后保持常驻，跨通话复用。");
+            else
+                SetAudioHint("下行音频已接通（模块麦克风 → 电脑扬声器），但上行音频打开失败。\r\n请检查电脑麦克风是否被占用，或点“刷新音频设备”后重试。");
+            return bOk || (_chkAudioMute != null && _chkAudioMute.Checked);
+        }
+
+        private void StopVoiceAudio()
+        {
+            bool had = _voicePathA != null || _voicePathB != null;
+            if (_voicePathA != null) { try { _voicePathA.Stop(); } catch { } try { _voicePathA.Dispose(); } catch { } _voicePathA = null; }
+            if (_voicePathB != null) { try { _voicePathB.Stop(); } catch { } try { _voicePathB.Dispose(); } catch { } _voicePathB = null; }
+            if (had) SetAudioHint("电脑音频已停止。\r\n模块语音桥保持常驻，跨通话复用；重启模块可重置语音桥。");
+        }
+
+        private void ApplyVoiceMute()
+        {
+            if (_chkAudioMute == null) return;
+            bool runningA = _voicePathA != null && _voicePathA.IsRunning;
+            if (!runningA) return;
+            if (_chkAudioMute.Checked)
+            {
+                if (_voicePathB != null) { try { _voicePathB.Stop(); } catch { } try { _voicePathB.Dispose(); } catch { } _voicePathB = null; }
+                _log.Add(LogSource.Voice, "上行已静音");
+                SetAudioHint("电脑音频已接通（上行静音）。\r\n模块麦克风（对方）→ 电脑扬声器。");
+            }
+            else
+            {
+                if (StartVoicePathB()) { _log.Add(LogSource.Voice, "上行已恢复：电脑麦克风 → 模块扬声器"); SetAudioHint("电脑音频已接通（双向）。\r\n模块麦克风（对方）→ 电脑扬声器；电脑麦克风 → 模块扬声器。"); }
+            }
+        }
+
+        private void TestVoiceAudio()
+        {
+            StartVoiceAudio();
+            _log.Add(LogSource.Voice, "音频测试 4 秒……");
+            RunLater(4000, delegate { StopVoiceAudio(); _log.Add(LogSource.Voice, "音频测试结束"); });
+        }
+
+        private string FindAdbPath()
+        {
+            try
+            {
+                string baseDir = AppDomain.CurrentDomain.BaseDirectory;
+                string[] cand = new string[]
+                {
+                    Path.Combine(baseDir, "platform-tools", "adb.exe"),
+                    Path.Combine(baseDir, "adb.exe"),
+                    Path.Combine(baseDir, "tools", "adb.exe")
+                };
+                foreach (string p in cand) if (File.Exists(p)) return p;
+                string path = Environment.GetEnvironmentVariable("PATH") ?? "";
+                foreach (string d in path.Split(';'))
+                {
+                    string dir = (d ?? "").Trim().Trim('"');
+                    if (dir.Length == 0) continue;
+                    string p = Path.Combine(dir, "adb.exe");
+                    if (File.Exists(p)) return p;
+                }
+            }
+            catch { }
+            return null;
+        }
+
+        private string RunToolCapture(string file, string args, int timeoutMs, out int exitCode)
+        {
+            exitCode = -1;
+            try
+            {
+                var psi = new ProcessStartInfo(file, args)
+                {
+                    UseShellExecute = false, CreateNoWindow = true,
+                    RedirectStandardOutput = true, RedirectStandardError = true,
+                    WorkingDirectory = Path.GetDirectoryName(file)
+                };
+                using (var p = Process.Start(psi))
+                {
+                    string o = p.StandardOutput.ReadToEnd();
+                    string e = p.StandardError.ReadToEnd();
+                    if (!p.WaitForExit(timeoutMs)) { try { p.Kill(); } catch { } }
+                    else exitCode = p.ExitCode;
+                    return ((o ?? "") + ((e ?? "").Length > 0 ? "\r\n" + e : "")).Trim();
+                }
+            }
+            catch (Exception ex) { return "ERROR: " + ex.Message; }
+        }
+
+        private void InstallVoiceBridge()
+        {
+            string baseDir = AppDomain.CurrentDomain.BaseDirectory;
+            string vdir = Path.Combine(baseDir, "voice");
+            string bin = Path.Combine(vdir, "vogt_voice");
+            string s1 = Path.Combine(vdir, "voice_start.sh");
+            string s2 = Path.Combine(vdir, "voice_stop.sh");
+            if (!File.Exists(bin) || !File.Exists(s1) || !File.Exists(s2))
+            {
+                _log.Add(LogSource.Voice, "找不到语音桥文件（voice\\vogt_voice、voice_start.sh、voice_stop.sh）");
+                SetAudioHint("找不到语音桥安装文件。请确认程序目录下有 voice 文件夹（发布包应包含）。");
+                return;
+            }
+            string adb = FindAdbPath();
+            if (adb == null)
+            {
+                _log.Add(LogSource.Voice, "找不到 adb.exe（程序目录 platform-tools 或 PATH）");
+                SetAudioHint("找不到 adb.exe。\r\n请把 platform-tools 文件夹放在程序目录，或在系统 PATH 中安装 adb 后重试。");
+                return;
+            }
+            int ec;
+            string devOut = RunToolCapture(adb, "devices", 8000, out ec);
+            string serial = null;
+            foreach (string raw in (devOut ?? "").Replace("\r", "").Split('\n'))
+            {
+                string line = raw.Trim();
+                Match m = Regex.Match(line, @"^(\S+)\s+device$");
+                if (m.Success) { serial = m.Groups[1].Value; break; }
+            }
+            if (serial == null)
+            {
+                _log.Add(LogSource.Voice, "安装语音桥：未发现 ADB 设备。请先在“设备”页点击“打开 ADB”，并确认 ADB 驱动已安装/已授权。");
+                SetAudioHint("未发现 ADB 设备，无法安装语音桥。\r\n请先在“设备”页点击“打开 ADB”（会重新枚举 USB），等本工具/系统识别 ADB 后再试。\r\n" + TrimText(devOut));
+                return;
+            }
+            _log.Add(LogSource.Voice, "安装语音桥：发现 ADB 设备 " + serial);
+            string newPath = "\"" + bin + "\"";
+            string p1 = RunToolCapture(adb, "-s " + serial + " push " + newPath + " /data/vogt_voice", 20000, out ec);
+            bool ok = ec == 0;
+            string p2 = ok ? RunToolCapture(adb, "-s " + serial + " push \"" + s1 + "\" /data/voice_start.sh", 12000, out ec) : "";
+            ok = ok && ec == 0;
+            string p3 = ok ? RunToolCapture(adb, "-s " + serial + " push \"" + s2 + "\" /data/voice_stop.sh", 12000, out ec) : "";
+            ok = ok && ec == 0;
+            string p4 = ok ? RunToolCapture(adb, "-s " + serial + " shell chmod 755 /data/vogt_voice /data/voice_start.sh /data/voice_stop.sh", 8000, out ec) : "";
+            ok = ok && ec == 0;
+            int pidEc;
+            string pidOut = RunToolCapture(adb, "-s " + serial + " shell pidof vogt_voice", 5000, out pidEc);
+            bool running = !string.IsNullOrEmpty(pidOut) && pidOut.IndexOf("ERROR:", StringComparison.Ordinal) < 0;
+            _log.Add(LogSource.Voice, "安装语音桥：" + (ok ? "成功" : "失败") + "。" + TrimText(p1 + " " + p2 + " " + p3 + " " + p4));
+            if (ok)
+            {
+                SetAudioHint("语音桥已推送到模块 /data。\r\n" + (running ? "模块语音桥当前正在运行，新文件要等重启模块后才会生效。" : "请在通话接通后启动（自动模式会自动启动）；启动一次后保持常驻。"));
+                _log.Add(LogSource.Voice, running ? "语音桥文件已更新；模块重启后生效" : "语音桥文件已安装完成");
+            }
+            else
+            {
+                SetAudioHint("语音桥安装失败，请查看底部日志。\r\n请确认“设备”页已打开 ADB、驱动正常、且模块 /data 有足够空间。");
+            }
+        }
+
+        private void StartModuleBridge()
+        {
+            if (_at == null || !_at.IsOpen)
+            {
+                _log.Add(LogSource.Voice, "串口未连接，无法启动模块语音桥");
+                return;
+            }
+            if (!HasActiveVoiceCall())
+            {
+                _log.Add(LogSource.Voice, "当前没有已接通的电话：模块语音桥需在通话接通后启动");
+                SetAudioHint("当前没有已接通的电话。\r\n请先拨打或接听，等通话接通后再启动语音桥；自动模式下会自行启动。");
+                return;
+            }
+            string r = _at.Send("AT+SYSCMD=sh /data/voice_start.sh", 1800, true);
+            _log.Add(LogSource.Voice, "已发送启动模块语音桥（需在通话中使用；已运行时会自动复用）");
+            SetAudioHint("模块语音桥启动命令已发送。\r\n若模块首次启动语音桥，请等 1~2 秒后再拨号/接听；成功后保持常驻。\r\n" + (r.IndexOf("ERROR", StringComparison.Ordinal) >= 0 ? "AT 返回 ERROR，请检查 /data/voice_start.sh 是否存在。" : ""));
+        }
+
+        private void StopModuleBridge()
+        {
+            StopVoiceAudio();
+            if (_at == null || !_at.IsOpen)
+            {
+                _log.Add(LogSource.Voice, "串口未连接，无法停止模块语音桥");
+                return;
+            }
+            _at.Send("AT+SYSCMD=sh /data/voice_stop.sh", 1200, true);
+            _log.Add(LogSource.Voice, "已发送停止模块语音桥命令");
+            SetAudioHint("模块语音桥已停止，电脑音频已关闭。");
+        }
+
+        private bool HasActiveVoiceCall()
+        {
+            if (_at == null || !_at.IsOpen || _at.Busy) return false;
+            string r = _at.Send("AT+CLCC", 900, false);
+            foreach (string raw in r.Replace("\r", "").Split('\n'))
+            {
+                Match m = Regex.Match(raw, @"\+CLCC:\s*(\d+),(\d+),(\d+),(\d+),(\d+),""([^""]*)"",(\d+)");
+                if (!m.Success) continue;
+                int stat = int.Parse(m.Groups[3].Value);
+                string num = m.Groups[6].Value;
+                // The module's firmware always leaves phantom entries with empty numbers;
+                // only treat a numbered, connected call as the real active call.
+                if (stat == 0 && num.Length > 0) return true;
+            }
+            return false;
+        }
+
+        private void VoiceAutoTick()
+        {
+            if (_at == null || !_at.IsOpen || _at.Busy) return;
+            if (_chkAudioAuto == null) return;
+            if (!_chkAudioAuto.Checked && !_voiceCallActive && !IsVoiceAudioRunning()) return;
+
+            bool active = HasActiveVoiceCall();
+            if (active == _voiceCallActive) return;
+            _voiceCallActive = active;
+            if (active)
+            {
+                _log.Add(LogSource.Voice, "检测到通话已接通");
+                if (_chkAudioAuto.Checked)
+                {
+                    if (_at.IsOpen && !_at.Busy)
+                        _at.Send("AT+SYSCMD=sh /data/voice_start.sh", 1800, true);
+                    if (StartVoiceAudio())
+                        SetAudioHint("通话中：模块语音桥保持运行，电脑音频已接通（双向）。\r\n模块麦克风（对方）→ 电脑扬声器；电脑麦克风 → 模块扬声器。\r\n下一通电话会自动复用语音桥。");
+                }
+                else
+                {
+                    SetAudioHint("通话中（自动音频未启用）。可点“接通音频”；语音桥需已在运行或点“启动语音桥”。");
+                }
+                RunLater(500, delegate { if (_at != null && _at.IsOpen && !_at.Busy) UpdateCallState(); });
+            }
+            else
+            {
+                StopVoiceAudio();
+                _log.Add(LogSource.Voice, "通话结束，电脑音频已停止；模块语音桥保持常驻");
+                SetAudioHint("通话结束，电脑音频已停止。\r\n模块语音桥保持常驻，下次通话可直接复用；重启模块可重置语音桥。");
+            }
         }
 
         // ============================================================

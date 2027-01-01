@@ -3,6 +3,9 @@ dist/
 *.exe
 *.log
 
+# Bundled Android SDK platform-tools ADB (used by the voice-bridge installer)
+!assets/platform-tools/adb.exe
+
 # Third-party driver binaries extracted locally for building the driver installer.
 # They are NOT redistributed with this repository - see scripts/extract-drivers.ps1
 src/driver_installer/drv/

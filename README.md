@@ -4,7 +4,8 @@
 
 Windows 与 Android 端的 4G 模块管理与诊断工具，主要面向 **DJI Cellular Dongle 2（IG831T，Fibocom NL668T-GL，Qualcomm MDM9607 / 9x07）**，也适用于同系列 NL668 / 9x07 模组的日常调试。
 
-> 当前版本：**Windows v1.1.0（新增短信）** + **VoGT+ classic v1.1.0（Android 4.0+，新增短信）** + **VoGT+ CE v2.1.0（Android 5.0+，Compose 现代 UI，新增短信）**。详见 [android/README.md](android/README.md) / [android-modern/README.md](android-modern/README.md)。
+> 当前已发布：**Windows v1.1.0（短信）** + **VoGT+ classic v1.1.0（Android 4.0+，短信）** + **VoGT+ CE v2.1.0（Android 5.0+，Compose 现代 UI，短信）**。详见 [android/README.md](android/README.md) / [android-modern/README.md](android-modern/README.md)。
+> **Windows 语音音频桥（v1.2.0）已集成到源码与本地构建，待发布；** 支持 UAC2 双向通话音频与一键安装模块语音桥。
 
 ![VoGT+ Toolbox](assets/screenshots/ui_device.png)
 
@@ -15,7 +16,7 @@ Windows 与 Android 端的 4G 模块管理与诊断工具，主要面向 **DJI C
 | **设备** | 自动识别 AT 口、连接唤醒（`ATI → AT → ATE0`）、型号/固件/IMEI/ICCID/SIM/信号/注册/运营商、USB 模式 30/31、ADB 开关、模块重启、USB 重枚举自动重连、**安装驱动** |
 | **SIM** | SIM 卡槽切换：`AT+GTSWITCHSIM=0` 物理 SIM / `=1` 内置 SIM；显示 `AT+GTDUALSIM?`、`AT$QCSIMSTAT?`、`CPIN`、`CCID`、`COPS`、`CEREG`；切换后自动等待 READY |
 | **连接** | APN / `CGDCONT` / `CGACT` / `GTRNDIS` 启停（ECM 模式 31）；Windows 网卡（Baiwang/NDIS/ECM）IP 显示、`ipconfig /renew`、Ping 测试 |
-| **语音** | `ATD<号码>;` 拨号、`ATH` 挂断、`ATA` 接听、`AT+CLCC` 状态；`RING` / `+CLIP` 来电弹窗 |
+| **语音** | `ATD<号码>;` 拨号、`ATH` 挂断、`ATA` 接听、`AT+CLCC` 状态；`RING` / `+CLIP` 来电弹窗；**UAC2 双向通话音频**：模块 `Source/Sink` 声卡 ↔ 电脑麦/扬声器，通话接通自动启用，模块语音桥常驻跨通话复用；“安装语音桥”可通过 ADB 一键部署 |
 | **网络诊断** | `AT+GTCCINFO?` 解析 LTE 服务小区 + 邻区（MCC/MNC、TAC、CellID、EARFCN、PCI、Band、带宽、RSSNR、RXLEV、RSRP、RSRQ），附原始返回 |
 | **AT 指令** | 任意 AT（超时可调）、常用指令快按钮、收藏 / 历史、**能力探测**（逐条试安全查询指令）、`AT+SYSCMD` 模块 shell |
 | **串口** | 所有 COM 端口 + 模块 USB 接口分类（MI_00 DIAG / MI_02 AT / MI_05 ADB / MI_06 UAC2 等） |
@@ -34,7 +35,16 @@ Windows 与 Android 端的 4G 模块管理与诊断工具，主要面向 **DJI C
 5. 上网：
    - **USB 模式 30（大疆私有 / QMI）**：驱动安装后会出现 `Baiwang Wireless Ethernet Adapter`，自动可用；
    - **USB 模式 31（标准 CDC-ECM）**：设备页切到 31，连接页设置 APN 后“启动上网（GTRNDIS=1,1）”。
-6. SIM 卡槽：SIM 页“切到物理 SIM (0)” / “切到内置 SIM (1)”。
+6. SIM 卡槽：SIM 页“切到物理 SIM (0)” / “切到内置 SIM (1)”。**拨打电话/收发短信需使用 CMCC 实体 SIM（0）；内置 eSIM 不能拨号。**
+
+### 🎧 Windows 通话音频（UAC2 双向）
+
+1. 设备页确认 **启用声卡 (UAC2)** 已生效；Windows 应出现 `麦克风 (Source/Sink)` / `扬声器 (Source/Sink)`。
+2. 首次使用：设备页点 **打开 ADB**，等系统识别 ADB；语音页点 **安装语音桥**（源码构建的 `dist/voice` 与 `dist/platform-tools` 已包含所需文件）。
+3. 语音页确认四个音频下拉自动选中（模块麦克风/扬声器 + 电脑麦/扬声器）；勾选 **通话时自动启用**。
+4. 拨打或接听。通话接通后自动启动模块语音桥并打开双向音频；通话结束只关闭电脑音频，模块语音桥保持常驻，下一通自动复用。
+5. 手动可用：**启动语音桥**（必须已接通电话）、**接通音频/停止音频**、**刷新音频设备**、**测试音频**、**静音**（只静音上行）。
+6. 注意：语音桥需要**在通话接通后启动一次**，之后保持常驻；**重启模块后重置**，第一通电话会再次自动启动。无号码来电不会自动识别，请手动启动语音桥/接通音频。模块重启后 SIM 会回到内置 eSIM，需要先切回物理 SIM 才能拨号。
 
 > 详细按键与命令说明见 [docs/USER_GUIDE.md](docs/USER_GUIDE.md)。
 
@@ -161,6 +171,7 @@ powershell -ExecutionPolicy Bypass -File android-modern\build.ps1
 
 ## 🗺️ 路线图
 
+- **Windows v1.2.0（待发布）**：**UAC2 双向通话音频**（模块语音桥 + 电脑麦/扬声器 + 自动启用 + ADB 一键安装/更新）
 - **Windows v1.1.0（已发布）**：在 v1.0 基础上新增**短信页**（读取/列表/删除/PDU 发送）
 - **VoGT+ classic v1.1.0（已发布）**：Android 4.0+：在 v1.0 基础上新增短信区
 - **VoGT+ CE v2.1.0（已发布）**：Android 5.0+ 现代 UI（Kotlin + Compose Material 3），6 个底部标签（设备/上网/短信/诊断/AT/日志），支持短信
@@ -173,4 +184,6 @@ powershell -ExecutionPolicy Bypass -File android-modern\build.ps1
 
 - 本仓库的**代码与文档**采用 MIT License（见 [LICENSE](LICENSE)）。
 - **第三方驱动文件**（Qualcomm / BAIWANG / vivo 等）版权归各自厂商所有，**不随本仓库分发**；`scripts/extract-drivers.ps1` 仅从本机已安装的驱动库中提取供本机构建使用。Releases 中提供的已构建驱动安装程序包含这些驱动，仅供适配该硬件的个人使用；商用/再分发请自行评估并遵守厂商许可。
+- `assets/platform-tools/` 内的 **ADB** 文件来自 Android SDK Platform-Tools，遵循其 Apache License 2.0（随附 `NOTICE.txt` 与 `source.properties`），用于将语音桥部署到模块。
+- `assets/voice/vogt_voice` 为本项目的模块端语音桥程序；由工具箱的“安装语音桥”通过 ADB 部署到模块 `/data`。
 - 本项目与 DJI、Fibocom、Qualcomm、BAIWANG 等厂商无隶属关系；使用本工具及改造硬件产生的任何后果由使用者自行承担，请遵守当地法律法规与运营商条款。

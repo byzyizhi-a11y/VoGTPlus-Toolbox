@@ -28,6 +28,20 @@ $a = @(
 if ($LASTEXITCODE -ne 0) { throw 'VoGT+ Toolbox build failed' }
 Write-Host "Built: $boxOut"
 
+# ---------- voice bridge assets (stage next to the toolbox) ----------
+$voiceSrc = Join-Path $root 'assets\voice'
+if (Test-Path $voiceSrc) {
+    $voiceDst = Join-Path $dist 'voice'
+    New-Item -ItemType Directory -Force $voiceDst | Out-Null
+    Copy-Item (Join-Path $voiceSrc '*') $voiceDst -Force
+}
+$ptSrc = Join-Path $root 'assets\platform-tools'
+if (Test-Path $ptSrc) {
+    $ptDst = Join-Path $dist 'platform-tools'
+    New-Item -ItemType Directory -Force $ptDst | Out-Null
+    Copy-Item (Join-Path $ptSrc '*') $ptDst -Force
+}
+
 if ($SkipDriverInstaller) { return }
 
 # ---------- Driver installer ----------
