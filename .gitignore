@@ -7,6 +7,12 @@ dist/
 # They are NOT redistributed with this repository - see scripts/extract-drivers.ps1
 src/driver_installer/drv/
 
+# Android build output / signing key (keystore is generated locally, don't publish)
+android/build/
+*.apk
+*.idsig
+android/*.keystore
+
 # IDE / user files
 .vs/
 *.user

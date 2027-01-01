@@ -1,5 +1,17 @@
 # Changelog
 
+## Android v1.0.0 - 2027-01-01
+
+- New **Android 4.0+ (minSdk 14)** app (`android/`), Java + raw USB Host API, no root and no kernel `cdc_ether` required:
+  - AT control over the module's vendor serial interfaces (MI_02 / MI_03): wake sequence, device info, AT terminal.
+  - USB mode 30/31 switch with reconnect, SIM slot switch (0 physical / 1 built-in), `AT+GTCCINFO?` diagnostics, APN / `GTRNDIS` dial.
+  - **User-space CDC-ECM bridge**: claims the ECM comm/data interfaces, selects the data alt setting with a raw `SET_INTERFACE` control transfer (API 14 compatible; `setInterface` itself is API 21+), runs a small DHCP client + ARP, and forwards IPv4 between the ECM bulk endpoints and a `VpnService` TUN.
+  - **Wi-Fi hotspot helper**: reflection `WifiManager.setWifiApEnabled` on Android 4.x; opens the system hotspot settings on Android 5.0+ where the platform forbids direct toggling. Hints about Android 12+ "Allow clients to use VPN".
+  - Foreground notification (notification channel on Android 8+), log to UI + logcat tag `VoGTPlus`.
+  - Desktop JVM self-test for the frame helpers (`android/test/FrameTest.java`).
+  - Build script: `android/build.ps1` (aapt2 + javac + d8 + zipalign + apksigner).
+- APK release asset: `VoGTPlus-Android-v1.0.0.apk` (tag `android-v1.0.0`).
+
 ## v1.0.0 - 2027-01-01
 
 Initial public release (Windows-first).

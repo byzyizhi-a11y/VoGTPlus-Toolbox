@@ -2,9 +2,9 @@
 
 # VoGT+ Toolbox
 
-Windows 端的 4G 模块管理与诊断工具，主要面向 **DJI Cellular Dongle 2（IG831T，Fibocom NL668T-GL，Qualcomm MDM9607 / 9x07）**，也适用于同系列 NL668 / 9x07 模组的日常调试。
+Windows 与 Android 端的 4G 模块管理与诊断工具，主要面向 **DJI Cellular Dongle 2（IG831T，Fibocom NL668T-GL，Qualcomm MDM9607 / 9x07）**，也适用于同系列 NL668 / 9x07 模组的日常调试。
 
-> 当前版本：**V1.0**（Windows 优先版）。跨平台规划在后续版本。
+> 当前版本：**Windows v1.0.0** + **Android v1.0.0（Android 4.0+，含用户态 CDC-ECM 上网与热点开关）**。Android 版详见 [android/README.md](android/README.md)。
 
 ![VoGT+ Toolbox](assets/screenshots/ui_device.png)
 
@@ -21,6 +21,7 @@ Windows 端的 4G 模块管理与诊断工具，主要面向 **DJI Cellular Dong
 | **串口** | 所有 COM 端口 + 模块 USB 接口分类（MI_00 DIAG / MI_02 AT / MI_05 ADB / MI_06 UAC2 等） |
 | **日志** | 统一日志（AT / DEV / NET / VOICE / SYS），按来源筛选、清空、导出 txt（可脱敏）、自动滚动 |
 | **驱动安装** | 独立安装程序：一键装好 **Qualcomm AT 串口（MI_02/MI_03）+ ADB（MI_05）+ Baiwang NDIS 网卡（MI_04）** 驱动，全新电脑免折腾 |
+| **Android** | Android 4.0+ 版：AT / 设备信息、SIM 切换、网络诊断、APN 拨号、**用户态 CDC-ECM 上网（VpnService）**、**热点开关**（详见 [android/README.md](android/README.md)） |
 
 ## 🚀 快速开始
 
@@ -36,6 +37,17 @@ Windows 端的 4G 模块管理与诊断工具，主要面向 **DJI Cellular Dong
 
 > 详细按键与命令说明见 [docs/USER_GUIDE.md](docs/USER_GUIDE.md)。
 
+### 📱 Android 版（Android 4.0+）
+
+<p align="center"><img src="assets/screenshots/android_main.png" width="260" alt="VoGT+ Toolbox Android"></p>
+
+1. 在 Releases 下载 `VoGTPlus-Android-v1.0.0.apk` 并安装（设置里允许“未知来源”）。
+2. 用 **OTG** 把模块接到手机 → 打开 App →「连接模块」→ 允许 USB 设备访问。
+3. 若当前不是 ECM 模式：点「ECM 模式 31」，等自动重枚举后重连（可能需再允许一次 USB 权限）。
+4. 填 APN →「开始 ECM 上网」→ 首次弹出 VPN 授权，点确定；日志出现 `DHCP: IP=...`、`ECM: 已连接 ...` 即成功。
+5. 热点：**Android 4.x** 可直接一键开关；**Android 5.0+** 会打开系统热点设置（系统限制）；**Android 12+** 在系统热点设置里打开「允许客户端使用 VPN」后，热点客户端可共享本 App 的 VPN/ECM 联网。
+6. 用户态 ECM 仅 IPv4、占用一个 VPN、需要 OTG；实现与限制详见 [android/README.md](android/README.md)。
+
 ## ⚠️ 使用注意
 
 - **AT 口唤醒**：本模块的 AT 口有时需要先发 `ATI` 再发 `AT` 才会响应后续 AT 命令；工具箱在连接时已自动执行 `ATI → AT → ATE0`。
@@ -46,6 +58,7 @@ Windows 端的 4G 模块管理与诊断工具，主要面向 **DJI Cellular Dong
 - `AT+QENG`、`AT+QCSQ`、`AT+QCAINFO`、`AT+GTCAINFO?`、`AT+CIREG?`、`AT+QIMS?` 在该模块上返回 `ERROR`，网络诊断改用 `AT+GTCCINFO?`。
 - MI_00 / MI_01（diag 等接口）未绑定驱动，设备管理器里会显示为 “Baiwang” 黄叹号，不影响 AT/ADB/上网。
 - 模块上**不要直接读取 `/dev/mtd` 原始字符设备**（可能导致模块挂起，需要拔插恢复）。
+- **Android 版**：`Android 5.0+` 第三方 App 无法直接开关热点（App 会给出提示并打开系统设置）；ECM 上网由 App 在用户态实现（VpnService），不是内核网卡，详见 [android/README.md](android/README.md)。
 
 更多模块/AT 备注见 [docs/MODULE_AT_NOTES.md](docs/MODULE_AT_NOTES.md)。
 
@@ -62,6 +75,11 @@ VoGTPlus-Toolbox/
 ├─ scripts/
 │  ├─ extract-drivers.ps1                   # 从本机 DriverStore 提取驱动包
 │  └─ build.ps1                             # 编译工具箱 + 驱动安装程序 → dist/
+├─ android/                                  # Android 4.0+ 版（Java，minSdk 14）
+│  ├─ AndroidManifest.xml
+│  ├─ res/  src/  test/
+│  ├─ build.ps1                             # aapt2 + javac + d8 + apksigner → dist/
+│  └─ README.md
 ├─ assets/
 │  ├─ icon.ico / logo.png
 │  └─ screenshots/
@@ -95,13 +113,29 @@ powershell -ExecutionPolicy Bypass -File scripts\build.ps1
 - `VoGT+ Toolbox.exe`
 - `VoGT+ Driver Installer.exe`（若 `src\driver_installer\drv\` 里的驱动文件齐全）
 
+### Android
+
+需要 JDK 17（推荐，JDK 25 会让 build-tools 34 的 d8 报错）+ Android SDK（`platforms;android-34`、`build-tools;34.0.0`）：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File android\build.ps1
+```
+
+输出 `android\dist\VoGTPlus-Android-v1.0.0.apk`。帧工具桌面自测：
+```powershell
+javac -d build\test android\src\com\vogtplus\toolbox\FrameUtil.java android\test\FrameTest.java
+java -cp build\test FrameTest
+```
+详见 [android/README.md](android/README.md)。
+
 ## 🗺️ 路线图
 
-- **V1.0（当前）**：设备 / SIM / 连接 / 语音 / 网络诊断 / AT 指令 / 串口 / 日志 + 驱动安装程序
-- **V1.1**：连接管理增强（自动重拨、IPv6、APN 配置集）、流量监控、网络测试（Ping / DNS / 丢包）
+- **V1.0（已发布）**：Windows 设备 / SIM / 连接 / 语音 / 网络诊断 / AT 指令 / 串口 / 日志 + 驱动安装程序
+- **Android v1.0（已发布）**：Android 4.0+ App：AT 控制、SIM 切换、GTCCINFO 诊断、APN 拨号、用户态 CDC-ECM VPN 上网、热点开关
+- **V1.1（Windows）**：连接管理增强（自动重拨、IPv6、APN 配置集）、流量监控、网络测试（Ping / DNS / 丢包）
 - **V1.2**：短信（收发 / 列表）、通话记录
 - **V1.3**：脚本中心、诊断报告（脱敏）、固件/救砖资源（只读）、能力矩阵持久化
-- **V2.0**：跨平台（UI 重做）+ 更新中心 + 更多模组适配
+- **V2.0**：更多模组适配 + 更新中心
 
 详见 [docs/DESIGN.md](docs/DESIGN.md)。
 
