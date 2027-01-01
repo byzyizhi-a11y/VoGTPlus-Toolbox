@@ -226,6 +226,7 @@ namespace VoGTPlus
         }
 
         IntPtr _hIn, _hOut;
+        public volatile bool MuteInput;
         AutoResetEvent _evt;
         Thread _inThread, _outThread;
         volatile bool _stop;
@@ -346,6 +347,7 @@ namespace VoGTPlus
                         {
                             byte[] data = new byte[h.dwBytesRecorded];
                             Marshal.Copy(h.lpData, data, 0, data.Length);
+                            if (MuteInput) Array.Clear(data, 0, data.Length);
                             while (_q.Count > 40) { byte[] junk; _q.TryDequeue(out junk); }
                             _q.Enqueue(data);
                         }
@@ -2619,8 +2621,8 @@ namespace VoGTPlus
 
         private bool StartVoicePathB()
         {
-            if (_chkAudioMute != null && _chkAudioMute.Checked) return true;
-            if (_voicePathB != null && _voicePathB.IsRunning) return true;
+            bool muted = _chkAudioMute != null && _chkAudioMute.Checked;
+            if (_voicePathB != null && _voicePathB.IsRunning) { _voicePathB.MuteInput = muted; return true; }
             AudioDev pcIn = SelectedAudioDev(_cmbAudioPcIn);
             AudioDev modOut = SelectedAudioDev(_cmbAudioModOut);
             if (pcIn == null || modOut == null)
@@ -2637,7 +2639,8 @@ namespace VoGTPlus
                 _voicePathB = null;
                 return false;
             }
-            _log.Add(LogSource.Voice, "上行音频已打开：电脑麦克风(" + pcIn.Name + ") → 模块扬声器(" + modOut.Name + ")");
+            _voicePathB.MuteInput = muted;
+            _log.Add(LogSource.Voice, "上行音频已打开：电脑麦克风(" + pcIn.Name + ") → 模块扬声器(" + modOut.Name + ")" + (muted ? " [静音]" : ""));
             return true;
         }
 
@@ -2651,10 +2654,14 @@ namespace VoGTPlus
                 // only the uplink path is opened per call.
                 if (_chkAudioMute != null && _chkAudioMute.Checked)
                 {
-                    if (bRunning) StopVoiceUplink();
+                    if (bRunning) { _voicePathB.MuteInput = true; return true; }
+                    // Keep the module UAC capture stream open even when muted; only
+                    // the captured samples are zeroed.  Closing this stream can make
+                    // the module bridge lose the call downlink.
+                    StartVoicePathB();
                     return true;
                 }
-                if (bRunning) return true;
+                if (bRunning) { _voicePathB.MuteInput = false; return true; }
                 if (StartVoicePathB())
                 {
                     SetAudioHint("电脑音频已接通（双向）。\r\n模块麦克风（对方）→ 电脑扬声器；电脑麦克风 → 模块扬声器。\r\n模块语音桥当前只绑定本通电话；下一通需重启模块。");
@@ -2721,10 +2728,18 @@ namespace VoGTPlus
             if (_chkAudioMute == null) return;
             bool runningA = _voicePathA != null && _voicePathA.IsRunning;
             if (!runningA) return;
-            if (_chkAudioMute.Checked)
+            bool muted = _chkAudioMute.Checked;
+            if (_voicePathB != null) _voicePathB.MuteInput = muted;
+            if (_voicePathB == null || !_voicePathB.IsRunning)
             {
-                if (_voicePathB != null) { try { _voicePathB.Stop(); } catch { } try { _voicePathB.Dispose(); } catch { } _voicePathB = null; }
-                _log.Add(LogSource.Voice, "上行已静音");
+                // Open/retain the UAC uplink stream even while muted; zeroing the
+                // samples is enough to mute, and keeping the stream open keeps the
+                // module voice bridge's downlink alive.
+                StartVoicePathB();
+            }
+            if (muted)
+            {
+                _log.Add(LogSource.Voice, "上行已静音（UAC 上行流保留，发送静音）");
                 SetAudioHint("电脑音频已接通（上行静音）。\r\n模块麦克风（对方）→ 电脑扬声器。");
             }
             else
