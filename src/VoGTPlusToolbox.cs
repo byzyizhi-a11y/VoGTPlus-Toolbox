@@ -1,4 +1,4 @@
-// VoGT+ Toolbox (V1.0, Windows-first redesign)
+﻿// VoGT+ Toolbox (V1.0, Windows-first redesign)
 // Target: DJI Cellular Dongle 2 (IG831T) / Fibocom NL668T-GL / Qualcomm MDM9607 (9x07)
 // Layout: top bar + left navigation + bottom live log.
 // Pages: 设备 / 连接 / 语音 / 网络诊断 / AT 指令 / 串口
@@ -576,36 +576,66 @@ namespace VoGTPlus
 
         void PlayLoop()
         {
-            while (!_stop)
+            // Keep several 20 ms waveOut buffers queued.  Waiting for each
+            // 20 ms buffer to complete before submitting the next one made
+            // playback ~1.6x slow (2 s of audio took ~3.3 s) and, together
+            // with network backlog, sounded like 0.25x slow-motion.
+            Queue<IntPtr> pending = new Queue<IntPtr>();
+            try
             {
-                try
+                while (!_stop)
                 {
-                    byte[] data;
-                    if (!_q.TryDequeue(out data)) { Thread.Sleep(2); continue; }
-                    if (data.Length == 0) continue;
-
-                    IntPtr buf = Marshal.AllocHGlobal(data.Length);
-                    Marshal.Copy(data, 0, buf, data.Length);
-                    IntPtr hdr = Marshal.AllocHGlobal(_hdrSize);
-                    WAVEHDR h = new WAVEHDR();
-                    h.lpData = buf;
-                    h.dwBufferLength = (uint)data.Length;
-                    Marshal.StructureToPtr(h, hdr, false);
-                    waveOutPrepareHeader(_hOut, hdr, (uint)_hdrSize);
-                    waveOutWrite(_hOut, hdr, (uint)_hdrSize);
-
-                    int guard = 0;
-                    while (!_stop && guard++ < 3000)
+                    try
                     {
-                        WAVEHDR hh = (WAVEHDR)Marshal.PtrToStructure(hdr, typeof(WAVEHDR));
-                        if ((hh.dwFlags & WHDR_DONE) != 0) break;
-                        Thread.Sleep(1);
+                        while (pending.Count < 8)
+                        {
+                            byte[] data;
+                            if (!_q.TryDequeue(out data)) break;
+                            if (data.Length == 0) continue;
+                            IntPtr buf = Marshal.AllocHGlobal(data.Length);
+                            Marshal.Copy(data, 0, buf, data.Length);
+                            IntPtr hdr = Marshal.AllocHGlobal(_hdrSize);
+                            WAVEHDR h = new WAVEHDR();
+                            h.lpData = buf;
+                            h.dwBufferLength = (uint)data.Length;
+                            Marshal.StructureToPtr(h, hdr, false);
+                            waveOutPrepareHeader(_hOut, hdr, (uint)_hdrSize);
+                            waveOutWrite(_hOut, hdr, (uint)_hdrSize);
+                            pending.Enqueue(hdr);
+                        }
+                        if (pending.Count > 0)
+                        {
+                            IntPtr hd = pending.Peek();
+                            WAVEHDR hh = (WAVEHDR)Marshal.PtrToStructure(hd, typeof(WAVEHDR));
+                            if ((hh.dwFlags & WHDR_DONE) != 0)
+                            {
+                                waveOutUnprepareHeader(_hOut, hd, (uint)_hdrSize);
+                                Marshal.FreeHGlobal(hh.lpData);
+                                Marshal.FreeHGlobal(hd);
+                                pending.Dequeue();
+                            }
+                            else Thread.Sleep(1);
+                        }
+                        else Thread.Sleep(2);
                     }
-                    waveOutUnprepareHeader(_hOut, hdr, (uint)_hdrSize);
-                    Marshal.FreeHGlobal(hdr);
-                    Marshal.FreeHGlobal(buf);
+                    catch { break; }
                 }
-                catch { break; }
+            }
+            finally
+            {
+                try { if (_hOut != IntPtr.Zero) waveOutReset(_hOut); } catch { }
+                while (pending.Count > 0)
+                {
+                    IntPtr hd = pending.Dequeue();
+                    try
+                    {
+                        WAVEHDR hh = (WAVEHDR)Marshal.PtrToStructure(hd, typeof(WAVEHDR));
+                        waveOutUnprepareHeader(_hOut, hd, (uint)_hdrSize);
+                        Marshal.FreeHGlobal(hh.lpData);
+                        Marshal.FreeHGlobal(hd);
+                    }
+                    catch { }
+                }
             }
         }
 
@@ -2072,10 +2102,10 @@ namespace VoGTPlus
             g.Controls.Add(new Label { Text = "拨号自动补英文分号（ATD10086;），挂断 ATH，接听 ATA。来电：是=接听，否=挂断，取消=忽略。", AutoSize = true, Location = new Point(14, 110), ForeColor = Color.Gray });
 
             // ---- UAC2 audio bridge + module voice bridge ----
-            var g2 = new GroupBox { Text = "语音音频（模块 UAC2 ↔ 电脑麦/扬声器）", Location = new Point(10, 190), Size = new Size(930, 245), Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right };
+            var g2 = new GroupBox { Text = "语音音频（ADB TCP 双向；UAC 声卡已停用）", Location = new Point(10, 190), Size = new Size(930, 245), Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right };
             p.Controls.Add(g2);
 
-            g2.Controls.Add(new Label { Text = "模块麦克风（对方的讲话）:", AutoSize = true, Location = new Point(14, 26) });
+            g2.Controls.Add(new Label { Text = "（未使用）模块麦克风:", AutoSize = true, Location = new Point(14, 26) });
             _cmbAudioModIn = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Location = new Point(190, 23), Size = new Size(300, 24) };
             g2.Controls.Add(_cmbAudioModIn);
             g2.Controls.Add(new Label { Text = "播放到（我的扬声器）:", AutoSize = true, Location = new Point(14, 56) });
@@ -2084,7 +2114,7 @@ namespace VoGTPlus
             g2.Controls.Add(new Label { Text = "我的麦克风:", AutoSize = true, Location = new Point(14, 86) });
             _cmbAudioPcIn = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Location = new Point(190, 83), Size = new Size(300, 24) };
             g2.Controls.Add(_cmbAudioPcIn);
-            g2.Controls.Add(new Label { Text = "模块扬声器（UAC 上行已停用）:", AutoSize = true, Location = new Point(14, 116) });
+            g2.Controls.Add(new Label { Text = "（未使用）模块扬声器:", AutoSize = true, Location = new Point(14, 116) });
             _cmbAudioModOut = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Location = new Point(190, 113), Size = new Size(300, 24) };
             g2.Controls.Add(_cmbAudioModOut);
 
@@ -2805,19 +2835,14 @@ namespace VoGTPlus
             SelectAudioByName(_cmbAudioModOut, keepModOut);
             SelectAudioByName(_cmbAudioPcOut, keepPcOut);
 
-            bool moduleReady = _cmbAudioModIn.Items.Count > 0 && _cmbAudioModOut.Items.Count > 0;
             bool pcReady = _cmbAudioPcIn.Items.Count > 0 && _cmbAudioPcOut.Items.Count > 0;
-            if (!moduleReady)
+            if (!pcReady)
             {
-                SetAudioHint("未发现模块 UAC2 声卡（Source/Sink）。\r\n请先在“设备”页点击“启用声卡 (UAC2)”；若已启用仍没有模块麦克风/扬声器，请检查 USB 驱动或重新插拔模块。");
-            }
-            else if (!pcReady)
-            {
-                SetAudioHint("已发现模块 UAC2 声卡，但没有找到完整的电脑麦克风/扬声器设备。请刷新或检查系统音频设备。");
+                SetAudioHint("没有找到完整的电脑麦克风/扬声器设备。\r\n请检查系统音频设备，然后点“刷新音频设备”。");
             }
             else
             {
-                SetAudioHint("已发现模块 UAC2 声卡与电脑音频设备。\r\n自动模式下，拨通电话后会自动启动模块语音桥并接通音频；模块语音桥当前只绑定本通电话；下一通需重启模块。");
+                SetAudioHint("已发现电脑音频设备（语音走 ADB TCP 双向，UAC 声卡已停用）。\r\n自动模式下，拨通电话后会自动启动模块语音桥并接通音频；模块语音桥当前只绑定本通电话；下一通需重启模块。");
             }
         }
 
@@ -2893,7 +2918,7 @@ namespace VoGTPlus
                 return false;
             }
             _voicePathB.MuteInput = muted;
-            _log.Add(LogSource.Voice, "上行已打开：电脑麦克风(" + pcIn.Name + ") → ADB TCP 9123（UAC 声卡仅用于下行）" + (muted ? " [静音]" : ""));
+            _log.Add(LogSource.Voice, "上行已打开：电脑麦克风(" + pcIn.Name + ") → ADB TCP 9123（UAC 已停用）" + (muted ? " [静音]" : ""));
             return true;
         }
 
@@ -2917,7 +2942,7 @@ namespace VoGTPlus
                 if (bRunning) { _voicePathB.MuteInput = false; return true; }
                 if (StartVoicePathB())
                 {
-                    SetAudioHint("电脑音频已接通（双向）。\r\n模块麦克风（对方）→ 电脑扬声器；电脑麦克风 → ADB TCP 上行。\r\n模块语音桥当前只绑定本通电话；下一通需重启模块。");
+                    SetAudioHint("电脑音频已接通（双向）。\r\n模块 CVP → ADB TCP 9124 → 电脑扬声器；电脑麦克风 → ADB TCP 上行。\r\n模块语音桥当前只绑定本通电话；下一通需重启模块。");
                     return true;
                 }
                 SetAudioHint("下行音频保持接通，但上行音频打开失败。\r\n请检查电脑麦克风是否被占用，或点“刷新音频设备”后重试。");
@@ -2949,9 +2974,9 @@ namespace VoGTPlus
             if (_chkAudioMute != null && _chkAudioMute.Checked)
                 _log.Add(LogSource.Voice, "已静音上行（不发送电脑麦克风声音）");
             if (_chkAudioMute != null && _chkAudioMute.Checked)
-                SetAudioHint("电脑音频已接通（上行静音）。\r\n模块麦克风（对方）→ 电脑扬声器。\r\n模块语音桥当前只绑定本通电话；下一通需重启模块。");
+                SetAudioHint("电脑音频已接通（上行静音）。\r\n模块 CVP → ADB TCP 9124 → 电脑扬声器。\r\n模块语音桥当前只绑定本通电话；下一通需重启模块。");
             else if (bOk)
-                SetAudioHint("电脑音频已接通（双向）。\r\n模块麦克风（对方）→ 电脑扬声器；电脑麦克风 → ADB TCP 上行。\r\n模块语音桥当前只绑定本通电话；下一通需重启模块。");
+                SetAudioHint("电脑音频已接通（双向）。\r\n模块 CVP → ADB TCP 9124 → 电脑扬声器；电脑麦克风 → ADB TCP 上行。\r\n模块语音桥当前只绑定本通电话；下一通需重启模块。");
             else
                 SetAudioHint("下行音频已接通（模块麦克风 → 电脑扬声器），但上行音频打开失败。\r\n请检查电脑麦克风是否被占用，或点“刷新音频设备”后重试。");
             return bOk || (_chkAudioMute != null && _chkAudioMute.Checked);
@@ -2963,7 +2988,7 @@ namespace VoGTPlus
             try { _voicePathB.Stop(); } catch { }
             try { _voicePathB.Dispose(); } catch { }
             _voicePathB = null;
-            _log.Add(LogSource.Voice, "上行已停止（保留下行 UAC 通路）");
+            _log.Add(LogSource.Voice, "上行已停止（保留下行 TCP 通路）");
         }
 
         private void StopVoiceAudio()
@@ -2991,11 +3016,11 @@ namespace VoGTPlus
             if (muted)
             {
                 _log.Add(LogSource.Voice, "上行已静音（ADB TCP 上行为静音样本）");
-                SetAudioHint("电脑音频已接通（上行静音）。\r\n模块麦克风（对方）→ 电脑扬声器。");
+                SetAudioHint("电脑音频已接通（上行静音）。\r\n模块 CVP → ADB TCP 9124 → 电脑扬声器。");
             }
             else
             {
-                if (StartVoicePathB()) { _log.Add(LogSource.Voice, "上行已恢复：电脑麦克风 → ADB TCP 上行"); SetAudioHint("电脑音频已接通（双向）。\r\n模块麦克风（对方）→ 电脑扬声器；电脑麦克风 → ADB TCP 上行。"); }
+                if (StartVoicePathB()) { _log.Add(LogSource.Voice, "上行已恢复：电脑麦克风 → ADB TCP 上行"); SetAudioHint("电脑音频已接通（双向）。\r\n模块 CVP → ADB TCP 9124 → 电脑扬声器；电脑麦克风 → ADB TCP 上行。"); }
             }
         }
 
@@ -3196,9 +3221,9 @@ namespace VoGTPlus
                         if (_at.IsOpen && !_at.Busy)
                             _at.Send("AT+SYSCMD=sh /data/voice_start.sh", 1800, true);
                         if (_chkAudioMute != null && _chkAudioMute.Checked)
-                            SetAudioHint("通话中：模块语音桥保持运行，电脑音频已接通（上行静音）。\r\n模块麦克风（对方）→ 电脑扬声器。\r\n当前语音桥只绑定本通电话；下一通需重启模块。");
+                            SetAudioHint("通话中：模块语音桥保持运行，电脑音频已接通（上行静音）。\r\n模块 CVP → ADB TCP 9124 → 电脑扬声器。\r\n当前语音桥只绑定本通电话；下一通需重启模块。");
                         else
-                            SetAudioHint("通话中：模块语音桥保持运行，电脑音频已接通（双向）。\r\n模块麦克风（对方）→ 电脑扬声器；电脑麦克风 → ADB TCP 上行。\r\n当前语音桥只绑定本通电话；下一通需重启模块。");
+                            SetAudioHint("通话中：模块语音桥保持运行，电脑音频已接通（双向）。\r\n模块 CVP → ADB TCP 9124 → 电脑扬声器；电脑麦克风 → ADB TCP 上行。\r\n当前语音桥只绑定本通电话；下一通需重启模块。");
                     }
                 }
                 else
@@ -3210,7 +3235,7 @@ namespace VoGTPlus
             else
             {
                 StopVoiceUplink();
-                _log.Add(LogSource.Voice, "通话结束，上行已停止；下行 UAC 通路保持，模块语音桥常驻");
+                _log.Add(LogSource.Voice, "通话结束，上行已停止；下行 TCP 通路保持，模块语音桥常驻");
                 SetAudioHint("通话结束，上行已停止；下行通路保持、模块语音桥常驻。\r\n注意：当前语音桥只绑定本通电话，下一通需先重启模块；请勿关闭工具箱窗口。");
             }
         }
@@ -3425,3 +3450,4 @@ namespace VoGTPlus
         }
     }
 }
+
