@@ -1,9 +1,9 @@
-# Changelog
+﻿# Changelog
 
 ## Windows v1.2.0 (unreleased)
 
-- **语音页新增 Windows 通话音频（UAC 下行 + ADB/TCP 上行）：**
-  - 模块 UAC2 下行（模块麦克风→电脑扬声器）保持 WinMM 路由；上行改用 ADB 端口转发 TCP 9123（电脑麦克风→模块），不再使用模块 UAC2 扬声器端点。自动识别设备并支持静音、测试、刷新。
+- **语音页新增 Windows 通话音频（全 ADB/TCP，UAC 不再使用）：**
+  - 上下行全部使用 ADB 端口转发 TCP：下行 9124（模块 CVP 原始 8k→电脑扬声器）、上行 9123（电脑麦克风→模块）。实测模块 UAC2 的播放（下行）即使单独打开也会引入噪声；CVP 原始 8k 下行 capture 正常（平坦度≈0.15），因此彻底绕开 UAC。自动识别设备并支持静音、测试、刷新。
   - 通话自动模式：检测到带号码的已接通电话后，先打开电脑 UAC2 音频，再启动模块语音桥并接通音频；通话结束上行停止、下行音频通路保留。**已知限制：语音桥只绑定启动它的那一通电话；下一通需重启模块。**
   - 手动控制：启动语音桥、接通/停止音频、测试音频、静音上行。
   - 新增 **安装语音桥**：通过随包 `platform-tools/adb.exe` 将 `voice/vogt_voice` 与启动脚本推送到模块 `/data`。
@@ -99,3 +99,4 @@ Initial public release (Windows-first).
 
 ### Docs
 - `docs/USER_GUIDE.md`, `docs/DRIVER_INSTALL.md`, `docs/MODULE_AT_NOTES.md`, `docs/DESIGN.md`.
+

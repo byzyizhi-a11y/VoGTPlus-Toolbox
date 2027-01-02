@@ -231,6 +231,10 @@ namespace VoGTPlus
         TcpClient _tcp;
         NetworkStream _tcpStream;
         Thread _netThread;
+        TcpClient _tcpDown;
+        NetworkStream _downStream;
+        Thread _downThread;
+        int _downPort;
         readonly ConcurrentQueue<byte[]> _tcpQ = new ConcurrentQueue<byte[]>();
         AutoResetEvent _evt;
         Thread _inThread, _outThread;
@@ -242,7 +246,7 @@ namespace VoGTPlus
         int _rate;
         int _blockAlign = 2;
 
-        public bool IsRunning { get { return _hIn != IntPtr.Zero; } }
+        public bool IsRunning { get { return _hIn != IntPtr.Zero || _hOut != IntPtr.Zero; } }
 
         public bool Start(int inDev, int outDev, out string error)
         {
@@ -315,6 +319,95 @@ namespace VoGTPlus
             }
             error = "无法打开电脑麦克风（48000/44100 Hz 均失败）";
             return false;
+        }
+
+        bool TryOpenOutput(int outDev, int rate, int channels)
+        {
+            WAVEFORMATEX fmt = new WAVEFORMATEX();
+            fmt.wFormatTag = 1;
+            fmt.nChannels = (ushort)channels;
+            fmt.nSamplesPerSec = (uint)rate;
+            fmt.wBitsPerSample = 16;
+            fmt.nBlockAlign = (ushort)(channels * 2);
+            fmt.nAvgBytesPerSec = (uint)(rate * channels * 2);
+            fmt.cbSize = 0;
+            IntPtr hOut = IntPtr.Zero;
+            uint r = waveOutOpen(out hOut, new IntPtr(outDev), ref fmt, IntPtr.Zero, IntPtr.Zero, CALLBACK_NULL);
+            if (r != 0) return false;
+            _hIn = IntPtr.Zero; _hOut = hOut;
+            return true;
+        }
+
+        public bool StartTcpDownlink(int outDev, int port, out string error)
+        {
+            error = null;
+            _downPort = port;
+            int[][] fmts = new int[][] { new int[] { 2, 48000 }, new int[] { 2, 44100 } };
+            foreach (int[] f in fmts)
+            {
+                if (TryOpenOutput(outDev, f[1], f[0]))
+                {
+                    _rate = f[1];
+                    _blockAlign = f[0] * 2;
+                    _stop = false;
+                    _outThread = new Thread(PlayLoop); _outThread.IsBackground = true; _outThread.Start();
+                    _downThread = new Thread(TcpDownlinkLoop); _downThread.IsBackground = true; _downThread.Start();
+                    return true;
+                }
+            }
+            error = "无法打开电脑扬声器（48000/44100 Hz 均失败）";
+            return false;
+        }
+
+        void TcpDownlinkLoop()
+        {
+            while (!_stop)
+            {
+                try
+                {
+                    if (_tcpDown == null)
+                    {
+                        var c = new TcpClient();
+                        try { c.Connect(IPAddress.Loopback, _downPort); }
+                        catch { try { c.Close(); } catch { } Thread.Sleep(100); continue; }
+                        _tcpDown = c;
+                        _downStream = c.GetStream();
+                    }
+                    byte[] pcm = new byte[320];
+                    int off = 0;
+                    while (off < 320 && !_stop)
+                    {
+                        int n = _downStream.Read(pcm, off, 320 - off);
+                        if (n <= 0) throw new IOException("dlink closed");
+                        off += n;
+                    }
+                    if (_stop) break;
+                    int ratio = _rate / 8000; if (ratio < 1) ratio = 1;
+                    int frames = 160 * ratio;
+                    byte[] outb = new byte[frames * 4];
+                    for (int i = 0; i < 160; i++)
+                    {
+                        short s = (short)(pcm[2 * i] | (pcm[2 * i + 1] << 8));
+                        byte lo = (byte)(s & 0xff), hi = (byte)((s >> 8) & 0xff);
+                        for (int k = 0; k < ratio; k++)
+                        {
+                            int idx = (i * ratio + k) * 4;
+                            outb[idx] = lo; outb[idx + 1] = hi;
+                            outb[idx + 2] = lo; outb[idx + 3] = hi;
+                        }
+                    }
+                    while (_q.Count > 40) { byte[] junk; _q.TryDequeue(out junk); }
+                    _q.Enqueue(outb);
+                }
+                catch
+                {
+                    try { if (_tcpDown != null) _tcpDown.Close(); } catch { }
+                    _tcpDown = null; _downStream = null;
+                    Thread.Sleep(100);
+                }
+            }
+            try { if (_tcpDown != null) _tcpDown.Close(); } catch { }
+            _tcpDown = null; _downStream = null;
         }
 
         byte[] ConvertTo8k(byte[] data)
@@ -521,12 +614,15 @@ namespace VoGTPlus
             if (_hIn == IntPtr.Zero && _hOut == IntPtr.Zero) return;
             _stop = true;
             try { if (_tcp != null) _tcp.Close(); } catch { }
+            try { if (_tcpDown != null) _tcpDown.Close(); } catch { }
             try { waveInStop(_hIn); } catch { }
             try { waveInReset(_hIn); } catch { }
             try { if (_inThread != null) _inThread.Join(600); } catch { }
             try { if (_outThread != null) _outThread.Join(600); } catch { }
             try { if (_netThread != null) _netThread.Join(600); } catch { }
+            try { if (_downThread != null) _downThread.Join(600); } catch { }
             _tcp = null; _tcpStream = null;
+            _tcpDown = null; _downStream = null;
             while (_tcpQ.Count > 0) { byte[] junk; _tcpQ.TryDequeue(out junk); }
             for (int i = 0; i < _inHdrs.Count; i++)
             {
@@ -2760,11 +2856,14 @@ namespace VoGTPlus
                 _log.Add(LogSource.Voice, "上行 ADB：未发现 ADB 设备。请先在设备页打开 ADB。");
                 return false;
             }
-            string o = RunToolCapture(adb, "-s " + serial + " forward tcp:" + port + " tcp:" + port, 6000, out ec);
-            if (ec != 0 || (o ?? "").IndexOf("error", StringComparison.OrdinalIgnoreCase) >= 0)
+            foreach (int p in new int[] { port, 9124 })
             {
-                _log.Add(LogSource.Voice, "上行 ADB forward 失败：" + TrimText(o));
-                return false;
+                string o = RunToolCapture(adb, "-s " + serial + " forward tcp:" + p + " tcp:" + p, 6000, out ec);
+                if (ec != 0 || (o ?? "").IndexOf("error", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    _log.Add(LogSource.Voice, "ADB forward " + p + " 失败：" + TrimText(o));
+                    return false;
+                }
             }
             return true;
         }
@@ -2824,30 +2923,28 @@ namespace VoGTPlus
                 SetAudioHint("下行音频保持接通，但上行音频打开失败。\r\n请检查电脑麦克风是否被占用，或点“刷新音频设备”后重试。");
                 return false;
             }
-            if (_cmbAudioModIn == null || _cmbAudioPcOut == null || _cmbAudioPcIn == null || _cmbAudioModOut == null) return false;
-            // Windows can reorder the waveOut device ids when the module UAC2 sound
-            // card is re-enumerated.  Re-read the list immediately before opening
-            // so a stale device index can never route the mic back to the PC speaker.
+            if (_cmbAudioPcOut == null || _cmbAudioPcIn == null) return false;
+            // Re-read the list immediately before opening: plugging in a headset
+            // changes the waveOut ids.
             RefreshAudioDevices();
-            AudioDev modIn = SelectedAudioDev(_cmbAudioModIn);
             AudioDev pcOut = SelectedAudioDev(_cmbAudioPcOut);
-            if (modIn == null || pcOut == null)
+            if (pcOut == null)
             {
-                _log.Add(LogSource.Voice, "模块麦克风或电脑扬声器未选择，无法建立下行音频");
-                SetAudioHint("缺少模块 UAC2 麦克风/扬声器。请先在“设备”页启用声卡 (UAC2)，再点“刷新音频设备”。");
+                _log.Add(LogSource.Voice, "电脑扬声器未选择，无法建立下行音频");
+                SetAudioHint("没有选择电脑扬声器。请点“刷新音频设备”。");
                 return false;
             }
             string err;
             _voicePathA = new VoiceAudioPath();
-            if (!_voicePathA.StartByName(modIn.Name, pcOut.Name, out err))
+            if (!_voicePathA.StartTcpDownlink(pcOut.Index, 9124, out err))
             {
-                _log.Add(LogSource.Voice, "下行音频打开失败（模块麦克风→电脑扬声器）: " + err + "；模块麦克风=" + modIn.Name + "，电脑扬声器=" + pcOut.Name);
+                _log.Add(LogSource.Voice, "下行 TCP 打开失败（ADB 9124→电脑扬声器）: " + err + "；电脑扬声器=" + pcOut.Name);
                 try { _voicePathA.Dispose(); } catch { }
                 _voicePathA = null;
                 SetAudioHint("下行音频打开失败：" + err);
                 return false;
             }
-            _log.Add(LogSource.Voice, "下行音频已打开：模块麦克风(" + modIn.Name + ") → 电脑扬声器(" + pcOut.Name + ")");
+            _log.Add(LogSource.Voice, "下行已打开：模块 CVP(8k) → ADB TCP 9124 → 电脑扬声器(" + pcOut.Name + ")（UAC 声卡不再使用）");
             bool bOk = StartVoicePathB();
             if (_chkAudioMute != null && _chkAudioMute.Checked)
                 _log.Add(LogSource.Voice, "已静音上行（不发送电脑麦克风声音）");
