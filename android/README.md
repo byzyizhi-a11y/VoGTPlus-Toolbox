@@ -1,4 +1,4 @@
-# VoGT+ classic — Android 4.0+ 版（v1.1.0）
+﻿# VoGT+ classic — Android 4.0+ 版（v1.1.0）
 
 旧版 UI（Java + 原生 Views，单页滚动），**Android 4.0+（API 14）** 可用。手机通过 OTG 直接驱动 **DJI Cellular Dongle 2 / Fibocom NL668T-GL**（USB `VID_2CA3 PID_4009`），不需要 root，也不需要内核 `cdc_ether`（ECM 由 App 在用户态实现）。
 
@@ -20,6 +20,7 @@
 | ECM 上网 | 用户态 CDC-ECM：comm/data 接口 + `SET_INTERFACE`（alt 1）+ 用户态 DHCP/ARP + `VpnService` TUN 转发（IPv4） |
 | **短信（v1.1.0 新增）** | 列表（序号/状态/号码/时间/内容）、刷新、删除、发送（PDU/UCS2，单条最多 70 字）；中文自动解码 |
 | 热点 | 开启/关闭 Wi-Fi 热点（4.x 反射；Android 5.0+ 打开系统热点设置） |
+| 关于 | 应用图标、开发者头像/信息（iC1aude / @byzyizhi-a11y）、GitHub 链接、版本与许可声明 |
 
 ## 短信说明
 
@@ -86,3 +87,4 @@ android/
 ├─ test/  (FrameTest.java, SmsUtilTest.java)
 └─ build.ps1
 ```
+

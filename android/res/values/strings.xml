@@ -8,4 +8,7 @@
     <string name="section_ecm">ECM 网卡（用户态 CDC-ECM + VPN）</string>
     <string name="section_hotspot">热点（Wi-Fi AP）</string>
     <string name="section_at">AT 终端</string>
+    <string name="about_title">关于</string>
+    <string name="about_icon">VoGT+ 图标</string>
+    <string name="about_avatar">开发者头像</string>
 </resources>

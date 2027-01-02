@@ -113,6 +113,11 @@ public class MainActivity extends Activity {
                 connectClick();
             }
         });
+        ((Button) findViewById(R.id.btnAbout)).setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                startActivity(new Intent(MainActivity.this, AboutActivity.class));
+            }
+        });
         ((Button) findViewById(R.id.btnRefresh)).setOnClickListener(new View.OnClickListener() {
             public void onClick(View v) {
                 refreshStatus();

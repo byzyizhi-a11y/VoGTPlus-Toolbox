@@ -19,6 +19,7 @@ $a = @(
     '/nologo', '/target:winexe', '/platform:anycpu', '/codepage:65001', '/optimize+',
     "/win32icon:$root\assets\icon.ico",
     "/resource:$root\assets\logo.png,VoGTPlus.logo.png",
+    "/resource:$root\assets\about\avatar.jpg,VoGTPlus.avatar.jpg",
     "/out:$boxOut",
     '/r:System.dll', '/r:System.Core.dll', '/r:System.Drawing.dll', '/r:System.Windows.Forms.dll',
     '/r:System.Management.dll', '/r:System.Web.Extensions.dll',

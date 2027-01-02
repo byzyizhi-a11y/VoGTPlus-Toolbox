@@ -29,6 +29,6 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 $out = Join-Path $root 'dist'
 New-Item -ItemType Directory -Force $out | Out-Null
 $apk = Join-Path $root 'app\build\outputs\apk\release\app-release.apk'
-$dest = Join-Path $out 'VoGTPlus-Android-v2.0.0.apk'
+$dest = Join-Path $out 'VoGTPlus-CE-v2.1.0.apk'
 Copy-Item $apk $dest -Force
 Write-Host "APK: $dest"

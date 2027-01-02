@@ -59,8 +59,12 @@ $javacArgs = @('-encoding', 'UTF-8', '-source', '8', '-target', '8',
 if ($LASTEXITCODE -ne 0) { throw 'javac failed' }
 
 Write-Host '--- d8 ---'
-$classes = Get-ChildItem (Join-Path $build 'classes') -Recurse -Filter *.class | ForEach-Object { $_.FullName }
-& "$bt\d8.bat" --min-api 14 --lib $platform --output (Join-Path $build 'dex') @classes
+# Passing every .class on the command line can exceed Windows' command-line
+# limit after adding pages; package them into a jar and let d8 read that.
+$classesJar = Join-Path $build 'classes.jar'
+& jar cf $classesJar -C (Join-Path $build 'classes') .
+if ($LASTEXITCODE -ne 0) { throw 'jar of classes failed' }
+& "$bt\d8.bat" --min-api 14 --lib $platform --output (Join-Path $build 'dex') $classesJar
 if ($LASTEXITCODE -ne 0) { throw 'd8 failed' }
 
 Write-Host '--- add classes.dex ---'

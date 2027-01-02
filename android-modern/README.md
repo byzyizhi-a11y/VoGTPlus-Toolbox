@@ -1,4 +1,4 @@
-# VoGT+ CE — Android 5.0+ 现代 UI 版（v2.1.0）
+﻿# VoGT+ CE — Android 5.0+ 现代 UI 版（v2.1.0）
 
 **Android 5.0+（API 21）** 的现代界面版本：**Kotlin + Jetpack Compose + Material 3**。
 与旧版 **[VoGT+ classic](../android/README.md)**（Android 4.0+，Java/Views）**同包名 `com.vogtplus.toolbox`、同签名**；
@@ -6,13 +6,14 @@ Android 5.0+ 上安装 CE 会自动升级 classic，Android 4.x 继续用 classi
 
 ## 特点
 
-- **底部导航（6 项）**：设备 / 上网 / **短信** / 诊断 / AT / 日志；卡片式布局、状态胶囊、深色/浅色跟随系统，Android 12+ 自动启用 Material You 动态取色。
+- **底部导航（7 项）**：设备 / 上网 / **短信** / 诊断 / AT / 日志 / 关于；卡片式布局、状态胶囊、深色/浅色跟随系统，Android 12+ 自动启用 Material You 动态取色。
 - **设备**：USB 授权与连接、IMEI / ICCID / 运营商 / 注册 / SIM / 信号、SIM 卡槽切换（物理/内置）、USB 模式 30/31、ADB、重启（二次确认）。
 - **上网**：APN 拨号（`CGDCONT` / `CGACT` / `GTRNDIS`）、ECM 状态卡（用户态 CDC-ECM + `VpnService`）、热点入口。
 - **短信（v2.1.0 新增）**：消息卡片列表（未读 ● / 状态 / 号码 / 时间 / 内容，点击展开）、刷新、自动刷新(10s)、回复、删除、发送（PDU / UCS2 单条，最多 70 字）。
 - **诊断**：`AT+GTCCINFO?` 结构化展示：RSRP / RSRQ / RSSNR / 带宽指标块、TAC / CellID / EARFCN / PCI、邻区、CSQ/COPS/CEREG 与原始返回。
 - **AT**：快捷指令横向列表、等宽输出区、输入发送。
 - **日志**：时间戳日志实时滚动、清空。
+- **关于**：应用图标、开发者头像/信息（iC1aude / @byzyizhi-a11y）、GitHub 主页/仓库/Releases/Issues、版本与许可声明。
 - 复用 classic 的 `AtUsb`、`FrameUtil`、`EcmVpnService`、`HotspotHelper`、`AppLog`（Java）与 `SmsUtil` / `SmsMsg`（Java）；ECM 在 API 21+ 优先使用 `UsbDeviceConnection.setInterface()`，失败再回退到原始 `SET_INTERFACE` 控制传输。
 
 ## 短信说明
@@ -73,3 +74,4 @@ android-modern/
             ├─ AppScaffold.kt      # 顶部状态条 + 底部导航（6 项）
             └─ Screens.kt          # 设备 / 上网 / 短信 / 诊断 / AT / 日志
 ```
+

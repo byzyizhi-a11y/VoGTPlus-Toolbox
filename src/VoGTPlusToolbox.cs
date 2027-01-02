@@ -1,4 +1,4 @@
-// VoGT+ Toolbox (V1.0, Windows-first redesign)
+﻿// VoGT+ Toolbox (V1.0, Windows-first redesign)
 // Target: DJI Cellular Dongle 2 (IG831T) / Fibocom NL668T-GL / Qualcomm MDM9607 (9x07)
 // Layout: top bar + left navigation + bottom live log.
 // Pages: 设备 / 连接 / 语音 / 网络诊断 / AT 指令 / 串口
@@ -8,6 +8,7 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
+using System.Drawing.Drawing2D;
 using System.Globalization;
 using System.IO;
 using System.IO.Ports;
@@ -1696,7 +1697,7 @@ namespace VoGTPlus
             top.Controls.Add(bStatus);
 
             _nav = new ListBox { Location = new Point(0, 70), Size = new Size(150, ClientSize.Height - 70 - 150), Anchor = AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left, BorderStyle = BorderStyle.FixedSingle, Font = new Font("Microsoft YaHei UI", 10F), ItemHeight = 34 };
-            _nav.Items.AddRange(new object[] { "设备", "SIM", "连接", "语音", "短信", "网络诊断", "AT 指令", "串口" });
+            _nav.Items.AddRange(new object[] { "设备", "SIM", "连接", "语音", "短信", "网络诊断", "AT 指令", "串口", "关于" });
             Controls.Add(_nav);
 
             _content = new Panel { Location = new Point(150, 70), Size = new Size(ClientSize.Width - 150, ClientSize.Height - 70 - 150), Anchor = AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right, BackColor = SystemColors.Control, Padding = new Padding(0), AutoScroll = false };
@@ -1704,7 +1705,7 @@ namespace VoGTPlus
 
             _pages = new Panel[]
             {
-                BuildDevicePage(), BuildSimPage(), BuildConnPage(), BuildVoicePage(), BuildSmsPage(), BuildNetDiagPage(), BuildAtPage(), BuildSerialPage()
+                BuildDevicePage(), BuildSimPage(), BuildConnPage(), BuildVoicePage(), BuildSmsPage(), BuildNetDiagPage(), BuildAtPage(), BuildSerialPage(), BuildAboutPage()
             };
             foreach (var p in _pages) { p.Dock = DockStyle.Fill; p.Visible = false; _content.Controls.Add(p); }
             _pages[0].Visible = true;
@@ -2459,6 +2460,112 @@ namespace VoGTPlus
                 _log.Add(LogSource.At, "短信发送失败: " + info);
                 MessageBox.Show(this, "发送失败:\n" + info, "发送短信", MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
+        }
+
+        private Panel BuildAboutPage()
+        {
+            var p = new Panel { Dock = DockStyle.Fill, BackColor = SystemColors.Control };
+
+            var logo = new PictureBox { Location = new Point(18, 12), Size = new Size(86, 86), SizeMode = PictureBoxSizeMode.Zoom };
+            try
+            {
+                using (var rs = System.Reflection.Assembly.GetExecutingAssembly().GetManifestResourceStream("VoGTPlus.logo.png"))
+                {
+                    if (rs != null) logo.Image = Image.FromStream(rs);
+                }
+            }
+            catch { }
+            p.Controls.Add(logo);
+
+            p.Controls.Add(new Label { Text = "VoGT+ Toolbox", Font = new Font("Microsoft YaHei UI", 22F, FontStyle.Bold), AutoSize = true, Location = new Point(118, 10) });
+            p.Controls.Add(new Label { Text = "DJI Cellular Dongle 2 / Fibocom NL668T-GL 工具箱", Font = new Font("Microsoft YaHei UI", 10F), AutoSize = true, Location = new Point(120, 52) });
+            p.Controls.Add(new Label { Text = "Windows v1.2.0 · MIT License", ForeColor = Color.Gray, AutoSize = true, Location = new Point(120, 78) });
+
+            var author = new GroupBox { Text = "开发者", Location = new Point(15, 108), Size = new Size(430, 194) };
+            p.Controls.Add(author);
+
+            var avatar = new PictureBox { Location = new Point(15, 30), Size = new Size(110, 110), SizeMode = PictureBoxSizeMode.Zoom, BackColor = Color.Transparent };
+            try
+            {
+                using (var rs = System.Reflection.Assembly.GetExecutingAssembly().GetManifestResourceStream("VoGTPlus.avatar.jpg"))
+                {
+                    if (rs != null)
+                    {
+                        using (var src = Image.FromStream(rs)) avatar.Image = RoundImage(src, 110);
+                    }
+                }
+            }
+            catch { }
+            author.Controls.Add(avatar);
+
+            author.Controls.Add(new Label { Text = "iC1aude", Font = new Font("Microsoft YaHei UI", 14F, FontStyle.Bold), AutoSize = true, Location = new Point(140, 28) });
+            author.Controls.Add(new Label { Text = "@byzyizhi-a11y", ForeColor = Color.Gray, AutoSize = true, Location = new Point(140, 60) });
+            author.Controls.Add(new Label { Text = "爱折腾 Linux 的一个每天对着电脑荧幕的高中牲", Location = new Point(140, 86), Size = new Size(275, 46), AutoSize = false });
+            var lnkProfile = new LinkLabel { Text = "GitHub 主页", AutoSize = true, Location = new Point(140, 144) };
+            lnkProfile.LinkClicked += delegate { OpenUrl("https://github.com/byzyizhi-a11y"); };
+            author.Controls.Add(lnkProfile);
+            var lnkRepo = new LinkLabel { Text = "项目仓库", AutoSize = true, Location = new Point(260, 144) };
+            lnkRepo.LinkClicked += delegate { OpenUrl("https://github.com/byzyizhi-a11y/VoGTPlus-Toolbox"); };
+            author.Controls.Add(lnkRepo);
+
+            var project = new GroupBox { Text = "项目", Location = new Point(455, 108), Size = new Size(480, 194) };
+            p.Controls.Add(project);
+            project.Controls.Add(new Label
+            {
+                Text = "VoGT+ Toolbox 是面向 DJI Cellular Dongle 2 / Fibocom NL668T-GL 的开源管理、诊断与语音工具。",
+                Location = new Point(15, 24), Size = new Size(450, 44), AutoSize = false
+            });
+            project.Controls.Add(new Label
+            {
+                Text = "支持 AT / SIM / 短信 / 网络诊断 / ADB / 通话音频。\r\nWindows 语音通路：UAC 已停用，使用 ADB TCP 8k 原始音频。",
+                Location = new Point(15, 72), Size = new Size(450, 48), AutoSize = false
+            });
+            var lRepo = new LinkLabel { Text = "GitHub 仓库", AutoSize = true, Location = new Point(15, 136) };
+            lRepo.LinkClicked += delegate { OpenUrl("https://github.com/byzyizhi-a11y/VoGTPlus-Toolbox"); };
+            project.Controls.Add(lRepo);
+            var lRel = new LinkLabel { Text = "Releases", AutoSize = true, Location = new Point(125, 136) };
+            lRel.LinkClicked += delegate { OpenUrl("https://github.com/byzyizhi-a11y/VoGTPlus-Toolbox/releases"); };
+            project.Controls.Add(lRel);
+            var lIss = new LinkLabel { Text = "Issues", AutoSize = true, Location = new Point(215, 136) };
+            lIss.LinkClicked += delegate { OpenUrl("https://github.com/byzyizhi-a11y/VoGTPlus-Toolbox/issues"); };
+            project.Controls.Add(lIss);
+            var lReadme = new LinkLabel { Text = "使用说明", AutoSize = true, Location = new Point(290, 136) };
+            lReadme.LinkClicked += delegate { OpenUrl("https://github.com/byzyizhi-a11y/VoGTPlus-Toolbox#readme"); };
+            project.Controls.Add(lReadme);
+
+            var lic = new GroupBox { Text = "许可与声明", Location = new Point(15, 312), Size = new Size(920, 120) };
+            p.Controls.Add(lic);
+            lic.Controls.Add(new Label
+            {
+                Text = "代码与文档采用 MIT License；随包的 ADB 工具遵循 Apache 2.0。\r\n本项目与 DJI、Fibocom、Qualcomm、BAIWANG 等厂商无隶属关系。\r\n使用本工具及改造硬件产生的任何后果由使用者自行承担，请遵守当地法律法规与运营商条款。\r\nCopyright © 2026–2027 iC1aude（@byzyizhi-a11y）",
+                Location = new Point(15, 24), Size = new Size(890, 82), AutoSize = false, ForeColor = Color.DimGray
+            });
+            return p;
+        }
+
+        private Image RoundImage(Image src, int size)
+        {
+            var bmp = new Bitmap(size, size);
+            using (var g = Graphics.FromImage(bmp))
+            {
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                g.Clear(Color.Transparent);
+                using (var path = new GraphicsPath())
+                {
+                    path.AddEllipse(0, 0, size - 1, size - 1);
+                    g.SetClip(path);
+                    g.DrawImage(src, new Rectangle(0, 0, size, size));
+                }
+                using (var pen = new Pen(Color.FromArgb(210, 210, 210), 1f)) g.DrawEllipse(pen, 0, 0, size - 1, size - 1);
+            }
+            return bmp;
+        }
+
+        private void OpenUrl(string url)
+        {
+            try { Process.Start(new ProcessStartInfo(url) { UseShellExecute = true }); }
+            catch (Exception ex) { try { _log.Add(LogSource.System, "打开链接失败: " + ex.Message); } catch { } }
         }
 
         private Panel BuildSerialPage()
@@ -3555,4 +3662,5 @@ namespace VoGTPlus
         }
     }
 }
+
 

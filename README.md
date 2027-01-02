@@ -1,4 +1,4 @@
-<p align="center"><img src="assets/logo.png" width="240" alt="VoGT+ Toolbox"></p>
+﻿<p align="center"><img src="assets/logo.png" width="240" alt="VoGT+ Toolbox"></p>
 
 # VoGT+ Toolbox
 
@@ -21,6 +21,7 @@ Windows 与 Android 端的 4G 模块管理与诊断工具，主要面向 **DJI C
 | **AT 指令** | 任意 AT（超时可调）、常用指令快按钮、收藏 / 历史、**能力探测**（逐条试安全查询指令）、`AT+SYSCMD` 模块 shell |
 | **串口** | 所有 COM 端口 + 模块 USB 接口分类（MI_00 DIAG / MI_02 AT / MI_05 ADB / MI_06 UAC2 等） |
 | **日志** | 统一日志（AT / DEV / NET / VOICE / SYS），按来源筛选、清空、导出 txt（可脱敏）、自动滚动 |
+| **关于** | 应用图标、开发者头像/信息（iC1aude / @byzyizhi-a11y）、GitHub / Releases / Issues / 使用说明链接、MIT 许可与免责声明 |
 | **驱动安装** | 独立安装程序：一键装好 **Qualcomm AT 串口（MI_02/MI_03）+ ADB（MI_05）+ Baiwang NDIS 网卡（MI_04）** 驱动，全新电脑免折腾 |
 | **短信** | 短信页：读取/列表、删除、发送（PDU/UCS2，单条最多 70 字）；中文 UCS2 解码；**CMCC 实体卡实测收发正常** |
 | **Android** | **VoGT+ CE（Android 5.0+，Compose Material 3 现代 UI，推荐）** 与 **VoGT+ classic（Android 4.0+，旧版 UI）**：设备 / SIM / 上网 / 诊断 / AT / 热点 / **短信**（PDU 发送、UCS2 解码、删除） |
@@ -190,4 +191,5 @@ powershell -ExecutionPolicy Bypass -File android-modern\build.ps1
 - `assets/platform-tools/` 内的 **ADB** 文件来自 Android SDK Platform-Tools，遵循其 Apache License 2.0（随附 `NOTICE.txt` 与 `source.properties`），用于将语音桥部署到模块。
 - `assets/voice/vogt_voice` 为本项目的模块端语音桥程序；由工具箱的“安装语音桥”通过 ADB 部署到模块 `/data`。
 - 本项目与 DJI、Fibocom、Qualcomm、BAIWANG 等厂商无隶属关系；使用本工具及改造硬件产生的任何后果由使用者自行承担，请遵守当地法律法规与运营商条款。
+
 

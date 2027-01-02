@@ -1,12 +1,14 @@
-# Changelog
+﻿# Changelog
 
 ## Windows v1.2.0 (unreleased)
 
+- **新增“关于”页**（左侧导航）：应用图标、开发者头像与信息（iC1aude / @byzyizhi-a11y）、GitHub 主页 / 项目仓库 / Releases / Issues / 使用说明链接、MIT 许可与免责声明；头像取自 `avatar.jpg`，图标使用现有 VoGT+ logo。**Android CE 与 classic 同步新增 About 页**。
 - **新增“通话后自动重启并切回物理SIM”选项**（语音页）：每通电话结束（挂断或对方结束）自动发送 `AT+CFUN=1,1`，等待 AT/ADB 重连后自动切回物理 SIM0，并等待注册；约 40~60 秒后下一通就是重启后首通。默认关闭，设置会保存。实测：10086 通话后自动重启、串口自动重连、SIM 自动从槽1切回槽0、ADB 仍为 1、语音桥不预启动。
 - 该选项只是自动执行原先的“单通后重启模块”，没有取消语音桥首通限制。
 
 - **修复语音慢放（像 0.25x）**：Windows 播放循环原先每写一个 20 ms waveOut buffer 就等它播完再写下一个；实测 2 秒音频耗时 3.291 秒。现改为最多同时排队 8 个 buffer，同样的 2 秒音频耗时 2.024 秒（≈1x）。全 TCP 原始 8k 通路保持不变。
-- 清理语音页误导文案：分组改为“ADB TCP 双向；UAC 声卡已停用”，模块麦克风/扬声器下拉标注“未使用”，并移除了对模块 UAC 声卡存在性的强制要求；现在只需要电脑麦克风/扬声器与 ADB。- **语音页新增 Windows 通话音频（全 ADB/TCP，UAC 不再使用）：**
+- 清理语音页误导文案：分组改为“ADB TCP 双向；UAC 声卡已停用”，模块麦克风/扬声器下拉标注“未使用”，并移除了对模块 UAC 声卡存在性的强制要求；现在只需要电脑麦克风/扬声器与 ADB。
+- **语音页新增 Windows 通话音频（全 ADB/TCP，UAC 不再使用）：**
   - 上下行全部使用 ADB 端口转发 TCP：下行 9124（模块 CVP 原始 8k→电脑扬声器）、上行 9123（电脑麦克风→模块）。实测模块 UAC2 的播放（下行）即使单独打开也会引入噪声；CVP 原始 8k 下行 capture 正常（平坦度≈0.15），因此彻底绕开 UAC。自动识别设备并支持静音、测试、刷新。
   - 通话自动模式：检测到带号码的已接通电话后，先打开电脑 UAC2 音频，再启动模块语音桥并接通音频；通话结束上行停止、下行音频通路保留。**已知限制：语音桥只绑定启动它的那一通电话；下一通需重启模块。**
   - 手动控制：启动语音桥、接通/停止音频、测试音频、静音上行。
@@ -31,6 +33,8 @@
 - `_chkSmsAuto` is off by default; reading marks messages as read (module behavior).
 
 ## VoGT+ CE v2.1.0 / VoGT+ classic v1.1.0 - 2027-01-01
+
+- **Android 两款同步新增 About 页**：VoGT+ CE 新增底部“关于”标签；VoGT+ classic 新增“关于”按钮与 AboutActivity。均包含应用图标、开发者头像、iC1aude / @byzyizhi-a11y 信息、GitHub 链接、版本与 MIT/免责声明；头像打包为应用资源。
 
 - Renamed Android editions: **VoGT+ CE** (modern Compose UI, Android 5.0+) and **VoGT+ classic** (legacy UI, Android 4.0+). Same package (`com.vogtplus.toolbox`) and signing key, so they replace each other and cannot be installed side by side.
 - SMS on both Android editions:
@@ -103,5 +107,6 @@ Initial public release (Windows-first).
 
 ### Docs
 - `docs/USER_GUIDE.md`, `docs/DRIVER_INSTALL.md`, `docs/MODULE_AT_NOTES.md`, `docs/DESIGN.md`.
+
 
 

@@ -22,6 +22,7 @@ import androidx.compose.material.icons.filled.Email
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.List
+import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Send
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
@@ -59,7 +60,8 @@ private val tabs = listOf(
     TabItem("短信", Icons.Default.Email),
     TabItem("诊断", Icons.Default.Info),
     TabItem("AT", Icons.Default.List),
-    TabItem("日志", Icons.Default.Build)
+    TabItem("日志", Icons.Default.Build),
+    TabItem("关于", Icons.Default.Person)
 )
 
 @Composable
@@ -99,7 +101,8 @@ fun AppScaffold(vm: ToolboxViewModel, onStartEcm: () -> Unit) {
                 2 -> SmsScreen(vm)
                 3 -> DiagScreen(vm)
                 4 -> AtScreen(vm)
-                else -> LogScreen(vm)
+                5 -> LogScreen(vm)
+                else -> AboutScreen()
             }
         }
     }
