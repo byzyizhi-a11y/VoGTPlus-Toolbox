@@ -1,4 +1,4 @@
-﻿// VoGT+ Toolbox (V1.0, Windows-first redesign)
+// VoGT+ Toolbox (V1.0, Windows-first redesign)
 // Target: DJI Cellular Dongle 2 (IG831T) / Fibocom NL668T-GL / Qualcomm MDM9607 (9x07)
 // Layout: top bar + left navigation + bottom live log.
 // Pages: 设备 / 连接 / 语音 / 网络诊断 / AT 指令 / 串口
@@ -69,6 +69,7 @@ namespace VoGTPlus
         public string Number = "10086";
         public bool AutoStatus = true;
         public bool Notify = true;
+        public bool AutoRebootAfterCall = false;
     }
 
     public class PersistData
@@ -1560,7 +1561,8 @@ namespace VoGTPlus
         private Label _lblCall;
         // voice audio bridge (UAC2 <-> PC)
         private ComboBox _cmbAudioModIn, _cmbAudioPcOut, _cmbAudioPcIn, _cmbAudioModOut;
-        private CheckBox _chkAudioAuto, _chkAudioMute;
+        private CheckBox _chkAudioAuto, _chkAudioMute, _chkAutoReboot;
+        private bool _autoRebootArm, _autoRebootPending;
         private Label _lblAudioHint;
         private System.Windows.Forms.Timer _tVoiceAuto;
         private VoiceAudioPath _voicePathA, _voicePathB;
@@ -1623,6 +1625,7 @@ namespace VoGTPlus
             {
                 _chkAutoStatus.Checked = _data.Settings.AutoStatus;
                 _chkNotify.Checked = _data.Settings.Notify;
+                _chkAutoReboot.Checked = _data.Settings.AutoRebootAfterCall;
                 _txtApn.Text = _data.Settings.Apn;
                 _numCid.Value = Math.Max(1, Math.Min(10, _data.Settings.Cid));
                 _txtNumber.Text = _data.Settings.Number;
@@ -1653,6 +1656,7 @@ namespace VoGTPlus
             _data.Settings.Number = (_txtNumber.Text ?? "").Trim();
             _data.Settings.AutoStatus = _chkAutoStatus.Checked;
             _data.Settings.Notify = _chkNotify.Checked;
+            _data.Settings.AutoRebootAfterCall = _chkAutoReboot != null && _chkAutoReboot.Checked;
             Store.Save(_data);
         }
 
@@ -1864,6 +1868,8 @@ namespace VoGTPlus
             bReboot.Click += delegate
             {
                 if (!Confirm("重启模块（AT+CFUN=1,1）？AT/ADB 会断开约 30~60 秒，之后自动重连。")) return;
+                _autoRebootArm = false;
+                _autoRebootPending = false;
                 _at.Send("AT+CFUN=1,1", 2000, true);
                 ReconnectAfterReenum(5000);
             };
@@ -1968,7 +1974,14 @@ namespace VoGTPlus
             if (!_at.IsOpen) { _log.Add(LogSource.System, "串口未连接"); return; }
             string name = slot == 0 ? "物理 SIM" : "内置 SIM";
             if (!Confirm("切换到 " + name + "（AT+GTSWITCHSIM=" + slot + "）？\n模块会重新搜网/注册，短暂断网。")) return;
-            _log.Add(LogSource.Device, "== 切换 SIM 卡槽到 " + name + "（槽 " + slot + "） ==");
+            SwitchSimSilent(slot);
+        }
+
+        private void SwitchSimSilent(int slot)
+        {
+            if (!_at.IsOpen) { _log.Add(LogSource.System, "串口未连接，无法切换 SIM"); return; }
+            string name = slot == 0 ? "物理 SIM" : "内置 SIM";
+            _log.Add(LogSource.Device, "== 切换 SIM 卡槽到 " + name + "（槽 " + slot + "，无确认） ==");
             _at.Send("AT+GTSWITCHSIM=" + slot, 1500, true);
             _lblSimSlot.Text = "当前槽位：正在切换到 " + name + "…";
             StartSimPoll(slot);
@@ -2126,6 +2139,7 @@ namespace VoGTPlus
             var bAudioTest = new Button { Text = "测试音频", Location = new Point(616, 53), Size = new Size(100, 26) };
             _chkAudioAuto = new CheckBox { Text = "通话时自动启用", AutoSize = true, Location = new Point(722, 55), Checked = true };
             _chkAudioMute = new CheckBox { Text = "静音（不发送我的声音）", AutoSize = true, Location = new Point(510, 86) };
+            _chkAutoReboot = new CheckBox { Text = "通话后自动重启并切回物理SIM", AutoSize = true, Location = new Point(722, 86) };
             g2.Controls.Add(bBridgeStart);
             g2.Controls.Add(bVoiceInstall);
             g2.Controls.Add(bAudioStart);
@@ -2134,6 +2148,7 @@ namespace VoGTPlus
             g2.Controls.Add(bAudioTest);
             g2.Controls.Add(_chkAudioAuto);
             g2.Controls.Add(_chkAudioMute);
+            g2.Controls.Add(_chkAutoReboot);
 
             _lblAudioHint = new Label
             {
@@ -2149,7 +2164,7 @@ namespace VoGTPlus
                 _at.Send("ATD" + num + ";", 2500, true);
                 RunLater(1500, delegate { UpdateCallState(); });
             };
-            bHang.Click += delegate { _at.Send("ATH", 1500, true); _voiceCallActive = false; StopVoiceUplink(); RunLater(800, delegate { UpdateCallState(); }); };
+            bHang.Click += delegate { _at.Send("ATH", 1500, true); _voiceCallActive = false; StopVoiceUplink(); RunLater(800, delegate { UpdateCallState(); }); RunLater(1600, delegate { ScheduleAutoRebootAfterCall(); }); };
             bAns.Click += delegate { _at.Send("ATA", 1500, true); RunLater(800, delegate { UpdateCallState(); }); };
             bClcc.Click += delegate { UpdateCallState(); };
             bBridgeStart.Click += delegate { StartModuleBridge(); };
@@ -2510,7 +2525,7 @@ namespace VoGTPlus
             t.Start();
         }
 
-        private void ReconnectAfterReenum(int initialDelayMs)
+        private void ReconnectAfterReenum(int initialDelayMs, bool switchPhysicalSim = false)
         {
             _at.Close();
             SetDisconnectedUi();
@@ -2536,6 +2551,11 @@ namespace VoGTPlus
                             Store.Save(_data);
                             OnConnected(p);
                             _log.Add(LogSource.Device, "已自动重连 " + p);
+                            if (switchPhysicalSim)
+                            {
+                                _log.Add(LogSource.Device, "自动重启完成，正在切回物理 SIM...");
+                                RunLater(1200, AutoSwitchPhysicalSimAfterReboot);
+                            }
                             return;
                         }
                     }
@@ -2544,12 +2564,39 @@ namespace VoGTPlus
                         t.Stop();
                         t.Dispose();
                         _tReconnect = null;
+                        _autoRebootPending = false;
                         _log.Add(LogSource.Device, "等待重连超时（约 75 秒），请手动刷新串口并连接");
                     }
                 };
                 t.Start();
                 _log.Add(LogSource.Device, "等待模块重新枚举 USB（最多约 75 秒）...");
             });
+        }
+
+        private void AutoSwitchPhysicalSimAfterReboot()
+        {
+            if (_at == null || !_at.IsOpen || _at.Busy)
+            {
+                RunLater(1000, AutoSwitchPhysicalSimAfterReboot);
+                return;
+            }
+            string r = _at.Send("AT+GTSWITCHSIM?", 1000, false);
+            string slot = DeviceOps.Val(r, @"\+GTSWITCHSIM:\s*(\d+)");
+            _autoRebootPending = false;
+            if (slot == "0")
+            {
+                _log.Add(LogSource.Device, "自动重启后来电：SIM 已是物理槽 0");
+                SetAudioHint("模块已自动重启并切回物理 SIM。\r\n等注册到 46000 后即可拨下一通（下一通为重启后首通）。");
+                return;
+            }
+            if (slot == "1")
+            {
+                SwitchSimSilent(0);
+                SetAudioHint("模块已自动重启，正在自动切回物理 SIM0（46000）。\r\n请等 SIM 注册完成后再拨下一通；下一通为重启后首通。");
+                return;
+            }
+            _log.Add(LogSource.Device, "自动重启后读取 SIM 槽失败，请手动切到物理 SIM0");
+            SetAudioHint("模块已自动重启，但自动切换物理 SIM 失败。\r\n请在 SIM 页手动切到物理 SIM (0)，等注册后再拨。");
         }
 
         // ============================================================
@@ -2761,6 +2808,7 @@ namespace VoGTPlus
             _ringShown = false;
             _clip = "";
             if (_lblCall != null) _lblCall.Text = "通话状态：空闲";
+            ScheduleAutoRebootAfterCall();
         }
 
         private void UpdateCallLabelFromRing()
@@ -3202,13 +3250,14 @@ namespace VoGTPlus
         {
             if (_at == null || !_at.IsOpen || _at.Busy) return;
             if (_chkAudioAuto == null) return;
-            if (!_chkAudioAuto.Checked && !_voiceCallActive && !IsVoiceAudioRunning()) return;
+            if (!_chkAudioAuto.Checked && !(_chkAutoReboot != null && _chkAutoReboot.Checked) && !_voiceCallActive && !IsVoiceAudioRunning()) return;
 
             bool active = HasActiveVoiceCall();
             if (active == _voiceCallActive) return;
             _voiceCallActive = active;
             if (active)
             {
+                _autoRebootArm = true;
                 _log.Add(LogSource.Voice, "检测到通话已接通");
                 if (_chkAudioAuto.Checked)
                 {
@@ -3237,7 +3286,54 @@ namespace VoGTPlus
                 StopVoiceUplink();
                 _log.Add(LogSource.Voice, "通话结束，上行已停止；下行 TCP 通路保持，模块语音桥常驻");
                 SetAudioHint("通话结束，上行已停止；下行通路保持、模块语音桥常驻。\r\n注意：当前语音桥只绑定本通电话，下一通需先重启模块；请勿关闭工具箱窗口。");
+                ScheduleAutoRebootAfterCall();
             }
+        }
+
+        private void ScheduleAutoRebootAfterCall()
+        {
+            if (!_autoRebootArm) return;
+            if (_chkAutoReboot == null || !_chkAutoReboot.Checked)
+            {
+                _autoRebootArm = false;
+                return;
+            }
+            if (_autoRebootPending) return;
+            _autoRebootArm = false;
+            _autoRebootPending = true;
+            _log.Add(LogSource.Voice, "通话结束；已启用“通话后自动重启模块”，1.5 秒后自动重启并切回物理 SIM");
+            SetAudioHint("通话结束，正在准备自动重启模块并切回物理 SIM…\r\n请等重连和 SIM 注册完成后再拨下一通。");
+            RunLater(1500, delegate
+            {
+                if (_chkAutoReboot == null || !_chkAutoReboot.Checked)
+                {
+                    _autoRebootPending = false;
+                    return;
+                }
+                PerformAutoRebootAfterCall();
+            });
+        }
+
+        private void PerformAutoRebootAfterCall()
+        {
+            if (_at == null || !_at.IsOpen)
+            {
+                _autoRebootPending = false;
+                _log.Add(LogSource.Voice, "自动重启模块失败：串口未连接");
+                return;
+            }
+            if (_at.Busy)
+            {
+                RunLater(500, PerformAutoRebootAfterCall);
+                return;
+            }
+            _autoRebootArm = false;
+            try { StopVoiceAudio(); } catch { }
+            _voiceCallActive = false;
+            _log.Add(LogSource.Voice, "自动重启模块（AT+CFUN=1,1），随后自动切回物理 SIM0");
+            SetAudioHint("模块正在自动重启并切回物理 SIM0。\r\n约需 40~60 秒；重连并注册 46000 后即可拨下一通（下一通为重启后首通）。");
+            _at.Send("AT+CFUN=1,1", 2000, true);
+            ReconnectAfterReenum(5000, true);
         }
 
         // ============================================================
