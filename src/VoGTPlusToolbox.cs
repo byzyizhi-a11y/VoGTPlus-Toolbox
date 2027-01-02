@@ -2174,6 +2174,15 @@ namespace VoGTPlus
             bAudioRefresh.Click += delegate { RefreshAudioDevices(); };
             bAudioTest.Click += delegate { TestVoiceAudio(); };
             _chkAudioMute.CheckedChanged += delegate { ApplyVoiceMute(); };
+            _chkAutoReboot.CheckedChanged += delegate
+            {
+                try
+                {
+                    _data.Settings.AutoRebootAfterCall = _chkAutoReboot.Checked;
+                    Store.Save(_data);
+                }
+                catch { }
+            };
 
             _tVoiceAuto = new System.Windows.Forms.Timer { Interval = 1200 };
             _tVoiceAuto.Tick += delegate { VoiceAutoTick(); };
